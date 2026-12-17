@@ -86,7 +86,7 @@ class RerankClient:
                         time.sleep(2 ** attempt)
 
             except Exception as e:
-                logger.error(f"Rerank API调用异常: {str(e)}")
+                logger.error("Rerank API 调用异常（error_type=%s）", type(e).__name__)
                 if attempt < self.config.MAX_RETRIES - 1:
                     time.sleep(2 ** attempt)
                 else:

@@ -192,7 +192,10 @@ class FewShotRetriever:
             self.hits += 1
         else:
             self.misses += 1
-            logger.info("few-shot 检索未命中（predicted=%s）: %s", predicted, str(question)[:60])
+            logger.info(
+                "few-shot 检索未命中（predicted=%s query_chars=%d）",
+                predicted, len(str(question)),
+            )
         return picked
 
     def stats(self) -> Dict[str, Any]:

@@ -305,7 +305,7 @@ class SemanticCache:
         except Exception as exc:  # noqa: BLE001
             with self._lock:
                 self._stats["embedding_errors"] += 1
-            logger.warning("semantic_cache_embedding_failed error=%s", exc)
+            logger.warning("semantic_cache_embedding_failed error_type=%s", type(exc).__name__)
             return None
 
     def _now(self) -> float:
@@ -363,7 +363,7 @@ class SemanticCache:
                             best_score = score
                             best_entry = entry
             except Exception as exc:  # noqa: BLE001
-                logger.warning("semantic_cache_redis_get_failed error=%s", exc)
+                logger.warning("semantic_cache_redis_get_failed error_type=%s", type(exc).__name__)
                 best_entry = None
                 best_score = -1.0
                 max_score = -1.0
@@ -445,7 +445,7 @@ class SemanticCache:
                 pipe.execute()
                 self._trim_redis(ns, index_key)
             except Exception as exc:  # noqa: BLE001
-                logger.warning("semantic_cache_redis_set_failed error=%s", exc)
+                logger.warning("semantic_cache_redis_set_failed error_type=%s", type(exc).__name__)
                 return False
         else:
             with self._lock:
@@ -475,7 +475,7 @@ class SemanticCache:
             with self._lock:
                 self._stats["evictions"] += overflow
         except Exception as exc:  # noqa: BLE001
-            logger.warning("semantic_cache_trim_failed error=%s", exc)
+            logger.warning("semantic_cache_trim_failed error_type=%s", type(exc).__name__)
 
     # ── 运维 ────────────────────────────────────────────────────────────
     def stats(self) -> Dict[str, Any]:
@@ -522,7 +522,7 @@ class SemanticCache:
                     self._redis.delete(*keys)
                 return removed
             except Exception as exc:  # noqa: BLE001
-                logger.warning("semantic_cache_clear_failed error=%s", exc)
+                logger.warning("semantic_cache_clear_failed error_type=%s", type(exc).__name__)
                 return 0
         with self._lock:
             if namespace is None:

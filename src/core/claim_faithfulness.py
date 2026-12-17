@@ -37,7 +37,7 @@ _NOISE_NUMBER_PATTERNS = (
         r"(?<!\d)(?:20\d{2}\s*年?\s*)?(?:[Qq][1-4]|[Hh][12])(?!\d)",
         re.IGNORECASE,
     ),
-    re.compile(r"(?<!\d)\d{6}(?:\.(?:SH|SZ|BJ))?(?!\d)", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z0-9])\d{6}(?:\.(?:SH|SZ|BJ))?(?![A-Za-z0-9])", re.IGNORECASE),
     re.compile(r"(?i)(?<![A-Za-z])(?:top|前)\s*\d{1,3}"),
     re.compile(r"第\s*\d{1,3}(?:名|位|大|强)?"),
     IDENTIFIER_TOKEN_RE,
@@ -98,6 +98,7 @@ def hits_to_materials(hits: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "full_text": text,
                 "table_id": table_id,
                 "is_table_material": True,
+                "evidence_id": payload.get("evidence_id") or hit.get("evidence_id"),
             }
         )
     return materials
@@ -136,6 +137,7 @@ def evaluate_claim_faithfulness(
     drop_structure_noise: bool = True,
     max_evidence_per_claim: int = DEFAULT_MAX_EVIDENCE_PER_CLAIM,
     max_evidence_per_ref: int = DEFAULT_MAX_EVIDENCE_PER_REF,
+    question: str = "",
 ) -> Dict[str, Any]:
     """逐 claim 评估答案是否被整表内容 / SQL 结果支持。
 
@@ -172,6 +174,7 @@ def evaluate_claim_faithfulness(
         max_evidence_per_claim=max_evidence_per_claim,
         max_evidence_per_ref=max_evidence_per_ref,
         extra_materials=extra,
+        question=question,
     )
 
     claims: List[Dict[str, Any]] = []
@@ -189,7 +192,9 @@ def evaluate_claim_faithfulness(
 
         if kind == "number":
             supported = bool(numbers) and not missing and bool(evidence)
-            support_basis = "number_match"
+            support_basis = "verified_arithmetic" if supported and any(
+                e.get("hit_type") == "verified_arithmetic" for e in evidence
+            ) else "number_match"
         else:
             strong = any(str(e.get("tier") or "") == "高" for e in evidence)
             supported = bool(strong)

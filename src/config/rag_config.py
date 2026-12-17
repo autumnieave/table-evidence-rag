@@ -65,13 +65,13 @@ class RAGConfig:
     """
 
     # ── 路径配置 ─────────────────────────────────────────────────────
-    MARKDOWN_DIR: str = field(default_factory=lambda: _env("MARKDOWN_DIR", "测试数据/附件5：研报数据/个股研报-解析结果-完整版-2.0"))
+    MARKDOWN_DIR: str = field(default_factory=lambda: _env("MARKDOWN_DIR", "data_corpus/全部数据/正式数据/附件5：研报数据/个股研报-解析结果-2.0"))
     """个股研报 Markdown 文件夹路径"""
-    EXCEL_METADATA_PATH: str = field(default_factory=lambda: _env("EXCEL_METADATA_PATH", "测试数据/附件5：研报数据/医疗服务_个股_研报信息.xlsx"))
+    EXCEL_METADATA_PATH: str = field(default_factory=lambda: _env("EXCEL_METADATA_PATH", "data_corpus/全部数据/正式数据/附件5：研报数据/个股_研报信息.xlsx"))
     """个股研报元数据 Excel 路径"""
-    INDUSTRY_MARKDOWN_DIR: str = field(default_factory=lambda: _env("INDUSTRY_MARKDOWN_DIR", "测试数据/附件5：研报数据/行业研报-解析结果-完整版-2.0"))
+    INDUSTRY_MARKDOWN_DIR: str = field(default_factory=lambda: _env("INDUSTRY_MARKDOWN_DIR", "data_corpus/全部数据/正式数据/附件5：研报数据/行业研报-解析结果-2.0"))
     """行业研报 Markdown 文件夹路径"""
-    INDUSTRY_EXCEL_PATH: str = field(default_factory=lambda: _env("INDUSTRY_EXCEL_PATH", "测试数据/附件5：研报数据/医疗服务_行业_研报信息.xlsx"))
+    INDUSTRY_EXCEL_PATH: str = field(default_factory=lambda: _env("INDUSTRY_EXCEL_PATH", "data_corpus/全部数据/正式数据/附件5：研报数据/行业_研报信息.xlsx"))
     """行业研报元数据 Excel 路径"""
     NEW_STOCK_DIR: str = field(default_factory=lambda: _env("NEW_STOCK_DIR", "测试数据/附件5：研报数据/个股研报-解析结果-完整版-2.0"))
     """增量插入：个股研报目录"""
@@ -135,6 +135,20 @@ class RAGConfig:
     AGENT_LANGGRAPH_MULTI_AGENT: bool = field(default_factory=lambda: _env("AGENT_LANGGRAPH_MULTI_AGENT", "false").lower() == "true")
     """LangGraph 多 Agent 协作开关（supervisor-workers：规划→财务/研报子 Agent→汇总；默认关闭，实验，需配合 AGENT_PLANNER_BACKEND=langgraph）"""
     AGENT_MULTI_DIRECT_RESULT: bool = field(default_factory=lambda: _env("AGENT_MULTI_DIRECT_RESULT", "true").lower() == "true")
+    AGENT_CONTRACT_SHADOW: bool = field(default_factory=lambda: _env("AGENT_CONTRACT_SHADOW", "false").lower() == "true")
+    """需求与证据契约影子检查：默认关闭，只记录缺项，不修改回答或触发补查。"""
+    AGENT_CONTRACT_MAX_FACTS: int = field(default_factory=lambda: int(_env("AGENT_CONTRACT_MAX_FACTS", "100")))
+    """每轮影子事实及工具记录上限，超出部分标记截断。"""
+    AGENT_RELIABILITY_ENABLED: bool = field(default_factory=lambda: _env("AGENT_RELIABILITY_ENABLED", "false").lower() == "true")
+    """有限纠正默认关闭；启用时约束工具参数、检查数值并缓冲正文，不增加纠正模型调用。"""
+    AGENT_RELIABILITY_MAX_SOURCE_CHARS: int = field(default_factory=lambda: int(_env("AGENT_RELIABILITY_MAX_SOURCE_CHARS", "100000")))
+    """单次同源父表恢复的原文长度上限，每个请求最多一次。"""
+    AGENT_TOOL_PAYLOAD_COMPACT: bool = field(default_factory=lambda: _env("AGENT_TOOL_PAYLOAD_COMPACT", "false").lower() == "true")
+    """模型侧工具材料精简候选，默认关闭；完整来源与图表保留在服务端。"""
+    AGENT_TOOL_PAYLOAD_MAX_CHARS: int = field(default_factory=lambda: int(_env("AGENT_TOOL_PAYLOAD_MAX_CHARS", "48000")))
+    """单份模型工具材料的JSON字符预算，不等于模型Token预算。"""
+    AGENT_TOOL_CONTEXT_MAX_CHARS: int = field(default_factory=lambda: int(_env("AGENT_TOOL_CONTEXT_MAX_CHARS", "96000")))
+    """同次模型请求的工具及结构化历史材料总字符预算，不含问题和系统提示词。"""
     AGGREGATOR_MODEL: str = field(default_factory=lambda: _env("AGGREGATOR_MODEL", ""))
     """多 Agent 汇总节点专用模型（默认空=跟随 LLM_MODEL；可设 qwen-flash 等更快模型压汇总耗时，env AGGREGATOR_MODEL）"""
     SUPERVISOR_MODEL: str = field(default_factory=lambda: _env("SUPERVISOR_MODEL", ""))
@@ -221,14 +235,22 @@ class RAGConfig:
     # ── 检索配置 ─────────────────────────────────────────────────────
     RETRIEVAL_K: int = field(default_factory=lambda: int(_env("RETRIEVAL_K", "50")))
     """向量检索召回的候选条数（Rerank 输入深度，默认 50；加深 K 提升召回层覆盖但 Rerank 后 top10 命中反降，见 docs/检索对比报告_rerank_*.md）"""
+    VECTOR_SEARCH_EXACT: bool = field(default_factory=lambda: _env("VECTOR_SEARCH_EXACT", "false").lower() == "true")
+    """手写向量路的Qdrant精确搜索候选开关，默认关闭，不改变候选深度或索引。"""
+    TABLE_RERANK_REPRESENTATION: str = field(default_factory=lambda: _env("TABLE_RERANK_REPRESENTATION", "current"))
+    """精排候选表示：current保持原行为；header_and_hit_row或whole_table仅替换唯一原表的精排输入。"""
+    TABLE_RERANK_DOCUMENT_BYTES: int = field(default_factory=lambda: int(_env("TABLE_RERANK_DOCUMENT_BYTES", "3800")))
+    """候选模式单条精排材料的UTF-8字节上限，含元数据；不是模型Token数。"""
+    TABLE_RERANK_REQUEST_BYTES: int = field(default_factory=lambda: int(_env("TABLE_RERANK_REQUEST_BYTES", "110000")))
+    """候选模式整次精排请求的保守字节代理上限，默认关闭时不应用。"""
     RERANK_TOP_N: int = field(default_factory=lambda: int(_env("RERANK_TOP_N", "10")))
     """重排序后返回的最终条数"""
     RERANK_OVERSAMPLE: int = field(default_factory=lambda: int(_env("RERANK_OVERSAMPLE", "2")))
     """Rerank 请求条数倍率：实际请求 RERANK_TOP_N×OVERSAMPLE，再经每文件上限收敛回 RERANK_TOP_N"""
     RERANK_MAX_PER_FILE: int = field(default_factory=lambda: int(_env("RERANK_MAX_PER_FILE", "2")))
     """精排后每文件最多保留片段数（0=不限制；缓解精排把上下文压缩到少数文件导致的引用覆盖下降）"""
-    ENTITY_GATE_ENABLED: bool = field(default_factory=lambda: _env("ENTITY_GATE_ENABLED", "false").lower() == "true")
-    """实体硬闸门（L5-B）：用查询解析出的公司实体对候选做硬过滤。**默认关**（软约束原样保留，便于 A/B）
+    ENTITY_GATE_ENABLED: bool = field(default_factory=lambda: _env("ENTITY_GATE_ENABLED", "true").lower() == "true")
+    """实体硬闸门（L5-B）：按问题显式公司并集对召回候选做硬过滤。默认开启，可通过环境变量关闭做对照。
     背景：软约束只是置换同一集合（精排吃全部 RETRIEVAL_K 条且对输入顺序不敏感），无法移除候选 ⇒ 只有硬过滤能改变最终 top-10"""
     ENTITY_GATE_MIN_KEEP: int = field(default_factory=lambda: int(_env("ENTITY_GATE_MIN_KEEP", "0")))
     """实体硬闸门安全阈值（可选，默认 0 = 不启用）：**实体命中数**低于该值时不过滤。
@@ -245,12 +267,42 @@ class RAGConfig:
     ROW_GATE_ENABLED: bool = field(default_factory=lambda: _env("ROW_GATE_ENABLED", "false").lower() == "true")
     """裸表行闸门（B-59 A）：排除「提到公司但不含指标词」的表格碎片（如 `300181. SZ 佐力药业 0.72 2.73 …`）。
     **默认关**。背景：全库 86% 的 chunk 不足 200 字，含「公司名+表行数字」的 864 条（1.5%）劫持了 4 道
-    「公司+财务指标」题 top-10 的 36/40（2026-10-16 实测，`docs/评估报告/B-59_精排丢弃4条_人工复核工作单_20261016.md`）"""
+    「公司+财务指标」题 top-10 的 36/40（2026-10-16 历史样本）"""
     ROW_GATE_MAX_CHARS: int = field(default_factory=lambda: int(_env("ROW_GATE_MAX_CHARS", "200")))
     """裸表行闸门的长度上限：超过该长度视为正文，一律保留（默认 200，与 `filters.row_gate.MAX_ROW_CHARS` 一致）"""
 
     TABLE_AGG_TOPK: int = field(default_factory=lambda: int(_env("TABLE_AGG_TOPK", "20")))
     """表聚合作用范围：仅对排序后前 TOPK 条候选中的表格行拉取父表（0=不限制；默认 20 与 Rerank oversample 对齐，避免低相关表格行拖慢首查）"""
+
+    TABLE_EVIDENCE_REPAIR_ENABLED: bool = field(default_factory=lambda: _env("TABLE_EVIDENCE_REPAIR_ENABLED", "true").lower() == "true")
+    """在候选预算内恢复旧表行的唯一原表和表头，不受Qdrant父表聚合前20条限制。"""
+    TABLE_REQUIRED_FACTS_ENABLED: bool = field(default_factory=lambda: _env("TABLE_REQUIRED_FACTS_ENABLED", "false").lower() == "true")
+    """默认关闭：在已有精排范围及来源配额内优先保留显式必答的唯一绑定表行。"""
+    TABLE_QUERY_ROWS_ENABLED: bool = field(default_factory=lambda: _env("TABLE_QUERY_ROWS_ENABLED", "false").lower() == "true")
+    """默认关闭：仅从选中唯一原表投影问题显式需要的原始指标行，保留原行溯源。"""
+    TABLE_QUERY_ROWS_MAX_ADDED_CHARS: int = field(default_factory=lambda: int(_env("TABLE_QUERY_ROWS_MAX_ADDED_CHARS", "2000")))
+    """选中单条材料允许追加的最大字符数，不截断原始行。"""
+    TABLE_QUERY_ROWS_TOTAL_ADDED_CHARS: int = field(default_factory=lambda: int(_env("TABLE_QUERY_ROWS_TOTAL_ADDED_CHARS", "6000")))
+    """本轮所有选中材料允许追加的累计字符数。"""
+    TABLE_QUERY_ROWS_MAX_CONTEXT_CHARS: int = field(default_factory=lambda: int(_env("TABLE_QUERY_ROWS_MAX_CONTEXT_CHARS", "20000")))
+    """生成材料字符预算，包含元数据；原有内容超限时只允许不增长的重投影。"""
+    EVIDENCE_SELECTION_ENABLED: bool = field(default_factory=lambda: _env("EVIDENCE_SELECTION_ENABLED", "true").lower() == "true")
+    """启用来源内去重、纯声明过滤及明确估值列覆盖保留；不把引用使用视为语义支持。"""
+    EVIDENCE_MIN_RERANK_SCORE: Optional[float] = field(default_factory=lambda: float(_env("EVIDENCE_MIN_RERANK_SCORE", "")) if _env("EVIDENCE_MIN_RERANK_SCORE", "").strip() else None)
+    """可选精排最低分；默认不设阈值，须经同模型人工相关性校准后显式配置。"""
+    ADAPTIVE_EVIDENCE_ENABLED: bool = field(default_factory=lambda: _env("ADAPTIVE_EVIDENCE_ENABLED", "false").lower() == "true")
+    """按需证据选择候选，默认关；启用会新增判定模型调用及有界补检索。"""
+    ADAPTIVE_EVIDENCE_MODEL: str = field(default_factory=lambda: _env("ADAPTIVE_EVIDENCE_MODEL", "qwen-flash"))
+    ADAPTIVE_EVIDENCE_MAX_ROUNDS: int = field(default_factory=lambda: int(_env("ADAPTIVE_EVIDENCE_MAX_ROUNDS", "1")))
+    """最多补充判定轮数；判定调用不超过此值加一，补检索不超过此值。"""
+    ADAPTIVE_EVIDENCE_MAX_CANDIDATES: int = field(default_factory=lambda: int(_env("ADAPTIVE_EVIDENCE_MAX_CANDIDATES", "100")))
+    ADAPTIVE_EVIDENCE_MAX_INPUT_CHARS: int = field(default_factory=lambda: int(_env("ADAPTIVE_EVIDENCE_MAX_INPUT_CHARS", "48000")))
+    """判定Prompt累计字符上限，不是Token或费用预算。"""
+    ADAPTIVE_EVIDENCE_MAX_CANDIDATE_CHARS: int = field(default_factory=lambda: int(_env("ADAPTIVE_EVIDENCE_MAX_CANDIDATE_CHARS", "4000")))
+    ADAPTIVE_EVIDENCE_MAX_CONTEXT_CHARS: int = field(default_factory=lambda: int(_env("ADAPTIVE_EVIDENCE_MAX_CONTEXT_CHARS", "20000")))
+    ADAPTIVE_EVIDENCE_MAX_SECONDS: float = field(default_factory=lambda: float(_env("ADAPTIVE_EVIDENCE_MAX_SECONDS", "90")))
+    """补查阶段调度软时限；不承诺中断已开始的检索或精排请求。"""
+    ADAPTIVE_EVIDENCE_MAX_OUTPUT_TOKENS: int = field(default_factory=lambda: int(_env("ADAPTIVE_EVIDENCE_MAX_OUTPUT_TOKENS", "1536")))
 
     # ── 生成配置 ─────────────────────────────────────────────────────
     TEMPERATURE: float = field(default_factory=lambda: float(_env("TEMPERATURE", "0.7")))
@@ -258,7 +310,7 @@ class RAGConfig:
     MAX_TOKENS: int = field(default_factory=lambda: int(_env("MAX_TOKENS", "2048")))
     """最大生成 Token 数（原 LangChainConfig.LLM_MAX_TOKENS 已并入）"""
     GENERATOR_CONTEXT_TOP_N: int = field(default_factory=lambda: int(_env("GENERATOR_CONTEXT_TOP_N", "10")))
-    """生成阶段使用的前置上下文条数（Rerank 后仍保留 RERANK_TOP_N 条用于引用，生成只喂前 N 条压 prefill 耗时；env GENERATOR_CONTEXT_TOP_N）"""
+    """生成阶段使用的前置上下文条数；引用同步裁剪并以 evidence_id 对应生成证据（env GENERATOR_CONTEXT_TOP_N）。"""
     STREAM: bool = field(default_factory=lambda: _env("STREAM", "true").lower() == "true")
     """是否流式输出"""
 
@@ -321,6 +373,14 @@ class RAGConfig:
     """MySQL 只读账号密码（生产环境必须用环境变量覆盖）"""
     MYSQL_DATABASE: str = field(default_factory=lambda: _env("MYSQL_DATABASE", "financial_database"))
     """MySQL 库名（含 4 张财务白名单表）"""
+    FINANCIAL_EXTRACTION_AMOUNT_TOLERANCE_10K_YUAN: str = field(default_factory=lambda: _env("FINANCIAL_EXTRACTION_AMOUNT_TOLERANCE_10K_YUAN", "0.02"))
+    """新财报抽取的金额校验容差（万元），不修改历史题目评分容差"""
+    FINANCIAL_EXTRACTION_RATIO_TOLERANCE_PP: str = field(default_factory=lambda: _env("FINANCIAL_EXTRACTION_RATIO_TOLERANCE_PP", "0.02"))
+    """新财报抽取的比率校验容差（百分点），零分母单列不适用"""
+    FINANCIAL_SOURCE_MANIFEST_PATH: str = field(default_factory=lambda: _env("FINANCIAL_SOURCE_MANIFEST_PATH", ""))
+    """可选的财务来源认证清单；仅认证逐行匹配的累计原值，不自动认证跨期差分。"""
+    FINANCIAL_SOURCE_MANIFEST_SHA256: str = field(default_factory=lambda: _env("FINANCIAL_SOURCE_MANIFEST_SHA256", ""))
+    """来源清单的固定SHA256；未配置或不匹配时保留未认证边界。"""
 
     # ── 多轮对话 ─────────────────────────────────────────────────────
     ENABLE_MULTI_TURN: bool = field(default_factory=lambda: _env("ENABLE_MULTI_TURN", "false").lower() == "true")

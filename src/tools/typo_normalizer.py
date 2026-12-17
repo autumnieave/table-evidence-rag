@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -82,6 +83,11 @@ def _fuzzy_company_fix(text: str, canonical_names: List[str]) -> Tuple[str, List
     chosen: List[Tuple[int, int, str]] = []
     if not out:
         return out, replaced
+    exact_spans = [
+        (match.start(), match.end())
+        for name in canonical_names if name and len(name) >= 3
+        for match in re.finditer(re.escape(name), out)
+    ]
     candidates: List[Tuple[int, int, str]] = []
     for name in canonical_names:
         if not name or len(name) < 3 or name in out:
@@ -90,6 +96,8 @@ def _fuzzy_company_fix(text: str, canonical_names: List[str]) -> Tuple[str, List
             if ln > len(out):
                 continue
             for i in range(0, len(out) - ln + 1):
+                if any(i < end and i + ln > start for start, end in exact_spans):
+                    continue
                 seg = out[i:i + ln]
                 if seg == name:
                     continue
@@ -164,7 +172,7 @@ def load_company_abbrs_from_config(config: Any) -> List[str]:
             except Exception:  # noqa: BLE001
                 pass
     except Exception as exc:  # noqa: BLE001
-        logger.warning("B-28 公司简称字典加载失败（Agent 入口仅做精简映射）: %s", exc)
+        logger.warning("B-28 公司简称字典加载失败（Agent 入口仅做精简映射，error_type=%s）", type(exc).__name__)
         _COMPANY_ABBR_CACHE = []
     return _COMPANY_ABBR_CACHE
 
@@ -191,6 +199,6 @@ def load_company_abbrs(conn: Any) -> List[str]:
             names = sorted({str(r[0]).strip() for r in rows if str(r[0]).strip()})
             logger.info("B-28 公司简称字典加载：%d 家", len(names))
         except Exception as exc:  # noqa: BLE001
-            logger.warning("B-28 公司简称加载失败（跳过公司模糊纠错）: %s", exc)
+            logger.warning("B-28 公司简称加载失败（跳过公司模糊纠错，error_type=%s）", type(exc).__name__)
         _COMPANY_ABBR_CACHE = names
     return _COMPANY_ABBR_CACHE

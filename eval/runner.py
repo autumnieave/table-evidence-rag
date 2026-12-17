@@ -28,7 +28,7 @@ if str(REPO_ROOT / "src") not in sys.path:
 SQL_SUITES = {
     "full": "tools.data_scripts.sql_full_regression_native",
     "agent": "tools.data_scripts.sql_full_regression_native",
-    # guard 套件已下线：SQL 守卫逻辑由 tests/test_sql_guard.py 覆盖，Dify 回归脚本已归档
+    # guard 套件已下线：SQL 守卫逻辑由 tests/finance/test_sql_guard.py 覆盖，Dify 回归脚本已归档
     "selftest": "tools.data_scripts.sql_validator_selftest",
     "defense": "tools.data_scripts.sql_defense_ablation",
     "backend_cmp": "tools.data_scripts.sql_agent_backend_compare_native",
@@ -133,6 +133,8 @@ def cmd_challenge(args: argparse.Namespace) -> int:
     from eval import challenge as challenge_mod
 
     if getattr(args, "rejudge", False):
+        if getattr(args, "host", ""):
+            raise ValueError("challenge_http_does_not_import_historical_reviews")
         from eval import challenge_run
         challenge_run.rejudge_file()
         return 0
@@ -152,6 +154,10 @@ def cmd_challenge(args: argparse.Namespace) -> int:
         if not items:
             print("无可执行条目（检查 --categories/--only/--limit）")
             return 2
+        if getattr(args, "host", ""):
+            from eval.challenge_http import cmd_challenge_http
+
+            return cmd_challenge_http(args, items)
         from eval import challenge_run
         return challenge_run.execute_items(items)
     print(f"挑战集 {args.version}（kind=challenge）：快照共 {golden['counts']['questions']} 条 / 五类通过标准：")
@@ -165,8 +171,8 @@ def cmd_challenge(args: argparse.Namespace) -> int:
 
 
 def cmd_retrieval(args: argparse.Namespace) -> int:
-    """retrieval：检索层对比（纯向量 vs 混合，引用命中），委托 eval.retrieval_cmp"""
-    from eval import retrieval_cmp
+    """retrieval：检索层对比（纯向量 vs 混合，引用命中），委托 eval.retrieval.retrieval_cmp"""
+    from eval.retrieval import retrieval_cmp
     return retrieval_cmp.main([
         "--collection", args.collection,
         "--k", str(args.k),
@@ -241,14 +247,161 @@ def cmd_llm_judge(args: Any) -> int:
 
 
 def cmd_multi_stage(args: Any) -> int:
-    """阶段 3 多阶段检索评测（委托 eval/multi_stage_eval.py）"""
-    from eval import multi_stage_eval
+    """阶段 3 多阶段检索评测（委托 eval/retrieval/multi_stage_eval.py）"""
+    from eval.retrieval import multi_stage_eval
     return multi_stage_eval.main(["--suite", args.suite])
 
 def build_parser() -> argparse.ArgumentParser:
     """组装子命令解析器"""
     parser = argparse.ArgumentParser(prog="eval", description="智能问数系统评估闭环（golden 版本化 + SQL/引用回归）")
     sub = parser.add_subparsers(dest="cmd", required=True)
+    from eval.evidence.evidence_selection_audit import cmd_evidence_selection_audit
+
+    p_evidence_audit = sub.add_parser("evidence-selection-audit", help="离线复用已保存的精排输入核验表头恢复与证据选择")
+    for option in ("run-dir", "corpus-root", "out-dir"):
+        p_evidence_audit.add_argument("--" + option, required=True)
+    p_evidence_audit.add_argument("--only", nargs="+", required=True)
+    p_evidence_audit.set_defaults(func=cmd_evidence_selection_audit)
+    from eval.evidence.evidence_comparison import cmd_evidence_comparison_prepare
+
+    p_evidence_pair = sub.add_parser("evidence-comparison-prepare", help="固定六题引用修复配对准备与零模型预检，不授权付费")
+    for option in ("historical-preparation", "pricing-proposal", "out-dir"):
+        p_evidence_pair.add_argument("--" + option, required=True)
+    p_evidence_pair.add_argument("--preflight", action="store_true", help="只读核库与索引、启动外部HTTP禁用的两组健康预检")
+    p_evidence_pair.set_defaults(func=cmd_evidence_comparison_prepare)
+    from eval.evidence.adaptive_comparison import cmd_adaptive_comparison_prepare
+
+    p_adaptive_pair = sub.add_parser("adaptive-comparison-prepare", help="同六题按需证据开关配对准备，仅做零供应商调用预检")
+    for option in ("historical-preparation", "pricing-proposal", "out-dir"):
+        p_adaptive_pair.add_argument("--" + option, required=True)
+    p_adaptive_pair.add_argument("--preflight", action="store_true")
+    p_adaptive_pair.set_defaults(func=cmd_adaptive_comparison_prepare)
+    from eval.evidence.evidence_execute import cmd_evidence_comparison_execute
+
+    p_evidence_execute = sub.add_parser("evidence-comparison-execute", help="执行已批准的六题两组真实回归，5元/200次共享预算")
+    for option in ("prepared-dir", "out-dir"):
+        p_evidence_execute.add_argument("--" + option, required=True)
+    p_evidence_execute.add_argument("--run", action="store_true")
+    p_evidence_execute.set_defaults(func=cmd_evidence_comparison_execute)
+    p_adaptive_execute = sub.add_parser("adaptive-comparison-execute", help="执行已批准的按需证据六题配对，5元/200次共享预算")
+    for option in ("prepared-dir", "out-dir"):
+        p_adaptive_execute.add_argument("--" + option, required=True)
+    p_adaptive_execute.add_argument("--run", action="store_true")
+    p_adaptive_execute.set_defaults(
+        func=cmd_evidence_comparison_execute, preparation_version="adaptive_evidence_pair_preparation_v1",
+    )
+    from eval.evidence.evidence_review import cmd_evidence_comparison_review, cmd_evidence_comparison_review_refresh
+
+    p_evidence_review = sub.add_parser("evidence-comparison-review", help="离线生成六题十二份匿名回答复核入口")
+    for option in ("prepared-dir", "run-dir", "out-dir"):
+        p_evidence_review.add_argument("--" + option, required=True)
+    p_evidence_review.set_defaults(func=cmd_evidence_comparison_review)
+    p_adaptive_review = sub.add_parser("adaptive-comparison-review", help="离线整理按需证据六题十二份匿名人评入口")
+    for option in ("prepared-dir", "run-dir", "out-dir"):
+        p_adaptive_review.add_argument("--" + option, required=True)
+    p_adaptive_review.set_defaults(func=cmd_evidence_comparison_review)
+    p_evidence_refresh = sub.add_parser("evidence-comparison-review-refresh", help="仅整理现有复核展示，不调用模型或改评分")
+    p_evidence_refresh.add_argument("--review-dir", required=True)
+    p_evidence_refresh.set_defaults(func=cmd_evidence_comparison_review_refresh)
+    from eval.evidence.review_execution_materials import cmd_review_execution_materials
+
+    p_review_materials = sub.add_parser(
+        "review-execution-materials", help="离线补齐现有复核页的程序作答依据、工具结果和最终HTTP输入",
+    )
+    for option in ("run-dir", "review-dir"):
+        p_review_materials.add_argument("--" + option, required=True)
+    p_review_materials.set_defaults(func=cmd_review_execution_materials)
+    from eval.evidence.review_markdown import cmd_review_markdown
+
+    p_review_markdown = sub.add_parser("review-markdown", help="离线导出Markdown集中复核表及逐题来源，不改回答或评分")
+    for option in ("review-dir", "out-dir"):
+        p_review_markdown.add_argument("--" + option, required=True)
+    p_review_markdown.set_defaults(func=cmd_review_markdown)
+    from eval.evidence.review_score_import import cmd_review_markdown_import
+
+    p_review_import = sub.add_parser("review-markdown-import", help="导入人工Markdown评分并汇总同题增退，不修改原件或代改分")
+    for option in ("review-dir", "markdown", "out-dir"):
+        p_review_import.add_argument("--" + option, required=True)
+    p_review_import.set_defaults(func=cmd_review_markdown_import)
+    from eval.delivery.local_delivery import cmd_local_delivery
+
+    p_delivery = sub.add_parser("local-delivery", help="本机交付准备、离线回放及显式获批真实SSE验收")
+    delivery_actions = p_delivery.add_subparsers(dest="action", required=True)
+    p_delivery_prepare = delivery_actions.add_parser("prepare")
+    p_delivery_prepare.add_argument("--comparison-dir", required=True)
+    p_delivery_prepare.add_argument("--out-dir", required=True)
+    p_delivery_prepare.set_defaults(func=cmd_local_delivery)
+    p_delivery_replay = delivery_actions.add_parser("serve-replay")
+    p_delivery_replay.add_argument("--prepared-dir", required=True)
+    p_delivery_replay.add_argument("--port", type=int, default=18000)
+    p_delivery_replay.set_defaults(func=cmd_local_delivery)
+    from eval.delivery.local_delivery_live import cmd_local_delivery_execute
+
+    p_delivery_live = delivery_actions.add_parser("execute", help="执行显式获批的独立SSE验收范围")
+    p_delivery_live.add_argument("--prepared-dir", required=True)
+    p_delivery_live.add_argument("--out-dir", required=True)
+    p_delivery_live.add_argument("--run", action="store_true")
+    p_delivery_live.set_defaults(func=cmd_local_delivery_execute)
+    from eval.delivery.local_candidate import cmd_local_candidate
+
+    p_candidate = sub.add_parser("local-candidate", help="A1＋J2本机功能验收准备、授权与SSE执行")
+    candidate_actions = p_candidate.add_subparsers(dest="action", required=True)
+    p_candidate_prepare = candidate_actions.add_parser("prepare")
+    p_candidate_prepare.add_argument("--binding-dir", required=True)
+    p_candidate_prepare.add_argument("--out-dir", required=True)
+    p_candidate_prepare.set_defaults(func=cmd_local_candidate)
+    p_source_recheck_prepare = candidate_actions.add_parser(
+        "prepare-source-recheck", help="离线冻结NEW01/NEW09/NEW35终稿来源复验范围，不授权付费",
+    )
+    p_source_recheck_prepare.add_argument("--binding-dir", required=True)
+    p_source_recheck_prepare.add_argument("--out-dir", required=True)
+    p_source_recheck_prepare.set_defaults(
+        func=cmd_local_candidate, source_recheck_task_ids=("NEW01", "NEW09", "NEW35"),
+    )
+    p_candidate_execute = candidate_actions.add_parser("execute")
+    p_candidate_execute.add_argument("--prepared-dir", required=True)
+    p_candidate_execute.add_argument("--out-dir", required=True)
+    p_candidate_execute.add_argument("--run", action="store_true")
+    p_candidate_execute.add_argument("--approval-text", default="")
+    p_candidate_execute.set_defaults(func=cmd_local_candidate)
+    p_candidate_serve = candidate_actions.add_parser("serve-candidate")
+    p_candidate_serve.add_argument("--out-dir", required=True)
+    p_candidate_serve.set_defaults(func=cmd_local_candidate)
+    from eval.delivery.local_clarification import cmd_local_clarification_prepare
+
+    p_clarification_prepare = delivery_actions.add_parser("prepare-clarification", help="准备两轮澄清验收及新预算，零模型调用")
+    p_clarification_prepare.add_argument("--prepared-dir", required=True)
+    p_clarification_prepare.add_argument("--out-dir", required=True)
+    p_clarification_prepare.set_defaults(func=cmd_local_clarification_prepare)
+    from eval.index_health import cmd_index_health
+
+    p_index_health = sub.add_parser("index-health", help="只读检查主索引、BM25缓存与来源资产")
+    p_index_health.add_argument("--out-dir", required=True)
+    p_index_health.set_defaults(func=cmd_index_health)
+
+    from eval.foundation.foundation_audit import cmd_foundation_audit
+
+    p_foundation = sub.add_parser("foundation-audit", help="离线检查冻结四表、认证来源和旧抽取入口，不调用模型")
+    for option in ("sql-snapshot", "source-manifest", "source-manifest-sha256", "live-proof", "out-dir"):
+        p_foundation.add_argument("--" + option, required=True)
+    p_foundation.add_argument("--asset-review", help="可选：仅预演已核三格资产金额，不写数据库")
+    p_foundation.add_argument("--asset-review-sha256", help="预演原文核对记录的固定指纹")
+    p_foundation.add_argument("--sql-snapshot-sha256", help="预演必须显式绑定的冻结四表指纹")
+    p_foundation.set_defaults(func=cmd_foundation_audit)
+
+    from eval.foundation.foundation_trace import cmd_foundation_trace
+
+    p_trace_audit = sub.add_parser("foundation-trace-audit", help="按trace核对既有六题Agent证据，不调用模型")
+    for option in ("run-dir", "capture-dir", "annotations", "out-dir"):
+        p_trace_audit.add_argument("--" + option, required=True)
+    p_trace_audit.set_defaults(func=cmd_foundation_trace)
+
+    from eval.foundation.extraction_acceptance import cmd_extraction_acceptance_prepare
+
+    p_extraction_prepare = sub.add_parser("foundation-extraction-prepare", help="离线捕获两份财报抽取请求，不调用模型或入库")
+    for option in ("review-dir", "out-dir"):
+        p_extraction_prepare.add_argument("--" + option, required=True)
+    p_extraction_prepare.set_defaults(func=cmd_extraction_acceptance_prepare)
 
     p_golden = sub.add_parser("golden", help="golden set 版本化管理")
     gsub = p_golden.add_subparsers(dest="golden_cmd", required=True)
@@ -302,6 +455,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_chal.add_argument("--dry-run", action="store_true", help="阶段 A：仅预览子集，不执行真实调用（默认）")
     p_chal.add_argument("--rejudge", action="store_true",
                         help="用最新判定词表重判既有结果 JSON（不调用 LLM）+ 回填人工复核 sidecar")
+    p_chal.add_argument("--host", default="", help="独立HTTP回归，仅允许127.0.0.1；不复用历史人评")
+    p_chal.add_argument("--out-dir", default="", help="HTTP回归专用新目录，禁止覆盖")
+    p_chal.add_argument("--runtime-record", default="", help="pipeline-runtime同进程身份与源码证明")
+    p_chal.add_argument("--sql-snapshot", default="", help="当前冻结四表快照")
+    p_chal.add_argument("--timeout", type=float, default=120, help="每题HTTP超时秒数，客户端不重试")
     p_chal.set_defaults(func=cmd_challenge)
 
     p_cons = sub.add_parser("consistency", help="一致性套件：同题重复生成，量化结构/数值/引用一致性（B-25A）")
@@ -326,6 +484,464 @@ def build_parser() -> argparse.ArgumentParser:
     p_ms = sub.add_parser("multi-stage", help="多阶段检索评测（entities / l5 / l5_vector / latency）")
     p_ms.add_argument("--suite", choices=("entities", "l5", "l5_full", "l5_vector", "latency"), required=True)
     p_ms.set_defaults(func=cmd_multi_stage)
+
+    from eval.pipeline.pipeline_benchmark import cmd_pipeline_benchmark
+
+    p_bench = sub.add_parser("pipeline-benchmark", help="原有链路评测适配（默认只预览，留出需显式资格）")
+    p_bench.add_argument("--dataset", required=True, help="本地任务金标JSON，推理前剥离事实")
+    p_bench.add_argument("--only", nargs="+", default=None)
+    p_bench.add_argument("--arm", choices=("current", "R0", "R1", "R2", "A0", "A1", "A2", "B0"), default="current")
+    p_bench.add_argument("--host", default="http://127.0.0.1:18000")
+    p_bench.add_argument("--index-audit", default="训练结果数据/评测计划_20261126/runs/online_index_audit.json")
+    p_bench.add_argument("--runtime-record", default="训练结果数据/评测计划_20261126/runs/api_process.json")
+    p_bench.add_argument("--out-dir", default="训练结果数据/评测计划_20261126/runs")
+    p_bench.add_argument("--corpus-sidecar", default="", help="仅整库中性元数据；禁止传入金标评分映射")
+    p_bench.add_argument("--sql-snapshot", default="", help="显式冻结四表JSON；SQL任务必须实时只读核对")
+    p_bench.add_argument("--scoring-binding", default="", help="评分专用版本绑定，仅写审阅记录，不传入推理")
+    p_bench.add_argument("--comparison-manifest", default="", help="A0/A1/A2核对当前组的共同模型、预算与Prompt")
+    p_bench.add_argument("--holdout-qualification", default="", help="冻结文件及评分差异绑定的正式留出采集资格")
+    p_action = p_bench.add_mutually_exclusive_group()
+    p_action.add_argument("--preflight", action="store_true", help="仅只读检查运行条件")
+    p_action.add_argument("--run", action="store_true", help="顺序运行，留出需通过冻结资格与实时预检")
+    p_bench.set_defaults(func=cmd_pipeline_benchmark)
+
+    from eval.agent.agent_protocol import cmd_agent_protocol_prepare
+
+    p_agent_protocol = sub.add_parser("agent-protocol-prepare", help="P0只读准备统一Agent60题和固定12题试点，不调用模型")
+    for option in ("baseline-qualification", "dataset", "sql-snapshot", "out-dir"):
+        p_agent_protocol.add_argument("--" + option, required=True)
+    p_agent_protocol.add_argument("--budget", default="", help="P1费用和调用上限JSON；缺省仍为不可执行P0草案")
+    p_agent_protocol.set_defaults(func=cmd_agent_protocol_prepare)
+
+    from eval.pipeline.pipeline_holdout import cmd_pipeline_holdout_prepare, cmd_pipeline_regression_prepare
+
+    p_regression = sub.add_parser("pipeline-regression-prepare", help="冻结已暴露题修复回归，保留首轮记录")
+    for option in ("baseline-qualification", "dataset", "sql-snapshot", "output"):
+        p_regression.add_argument("--" + option, required=True)
+    p_regression.add_argument("--only", nargs="+", required=True)
+    p_regression.add_argument("--data-revision", default="", help="显式已应用的逐格数据修订；不覆盖旧快照")
+    p_regression.set_defaults(func=cmd_pipeline_regression_prepare)
+
+    from eval.pipeline.pipeline_holdout import cmd_pipeline_comparison_prepare
+
+    p_comparison = sub.add_parser("pipeline-comparison-prepare", help="冻结共同修复后的同版本60/30题比较")
+    for option in ("baseline-qualification", "dataset", "sql-snapshot", "protocol", "output"):
+        p_comparison.add_argument("--" + option, required=True)
+    p_comparison.add_argument("--data-revision", default="")
+    p_comparison.set_defaults(func=cmd_pipeline_comparison_prepare)
+
+    p_holdout = sub.add_parser("pipeline-holdout-prepare", help="只读对账并冻结留出答案采集资格")
+    for option in (
+        "candidate", "dataset", "sources", "reference", "sql-snapshot",
+        "comparison-manifest", "index-audit", "protocol", "out-dir",
+    ):
+        p_holdout.add_argument("--" + option, required=True)
+    p_holdout.set_defaults(func=cmd_pipeline_holdout_prepare)
+
+    from eval.pipeline.pipeline_review import cmd_pipeline_review
+
+    p_review = sub.add_parser("pipeline-review", help="离线汇总人工评分并核对原始回答绑定")
+    p_review.add_argument("--review", required=True, help="已填写的人工评分JSON，保持原件不变")
+    p_review.add_argument("--run-dir", required=True, help="原始任务运行目录")
+    p_review.add_argument("--out-dir", required=True, help="不存在的新输出目录，禁止覆盖")
+    p_review.set_defaults(func=cmd_pipeline_review)
+
+    from eval.pipeline.pipeline_paired_review import cmd_pipeline_paired_review
+
+    p_paired = sub.add_parser("pipeline-paired-review", help="离线汇总开发配对人评，不修改原标签")
+    p_paired.add_argument("--review", required=True, help="新增18份回答的人工评分JSON")
+    p_paired.add_argument("--a3-scores", required=True, help="已绑定原回答哈希的A3六题评分")
+    p_paired.add_argument("--run-dir", required=True, help="含原24候选模板和组名映射的目录")
+    p_paired.add_argument("--adjudication", default="", help="可选：绑定原评分和真实输入的DEV05来源追加裁定")
+    p_paired.add_argument("--out-dir", required=True, help="不存在的新输出目录")
+    p_paired.set_defaults(func=cmd_pipeline_paired_review)
+
+    from eval.pipeline.pipeline_holdout_review import cmd_pipeline_holdout_review
+
+    p_holdout_review = sub.add_parser("pipeline-holdout-review", help="离线核验留出盲化评分并汇总基线与消融")
+    for option in ("review", "mapping", "dataset", "qualification", "run-dir", "out-dir"):
+        p_holdout_review.add_argument("--" + option, required=True)
+    p_holdout_review.set_defaults(func=cmd_pipeline_holdout_review)
+
+    from eval.pipeline.pipeline_retrieval_audit import cmd_pipeline_retrieval_audit
+
+    p_retrieval_audit = sub.add_parser("pipeline-retrieval-audit", help="离线复算留出来源命中，保留表级真值缺口")
+    for option in (
+        "review", "mapping", "dataset", "qualification", "run-dir",
+        "sources", "source-review", "gold-mapping", "sidecar", "out-dir",
+    ):
+        p_retrieval_audit.add_argument("--" + option, required=True)
+    p_retrieval_audit.set_defaults(func=cmd_pipeline_retrieval_audit)
+
+    from eval.benchmark_runtime import cmd_pipeline_runtime
+
+    p_runtime = sub.add_parser("pipeline-runtime", help="启动带同进程只读证明的本地评测API")
+    p_runtime.add_argument("--run", action="store_true", help="实际启动；默认仅预览")
+    p_runtime.add_argument("--host", default="127.0.0.1")
+    p_runtime.add_argument("--port", type=int, default=18000)
+    p_runtime.add_argument("--sql-snapshot", required=True)
+    p_runtime.add_argument("--runtime-record", required=True)
+    p_runtime.add_argument("--capture-dir", default="", help="仅评测进程记录真实生成上下文、规划和工具调用")
+    p_runtime.add_argument("--budget", default="", help="独立评测进程的供应商调用预算与usage采集")
+    p_runtime.add_argument("--deny-provider", action="store_true", help="仅本机HTTP预检，阻断外部供应商调用")
+    p_runtime.set_defaults(func=cmd_pipeline_runtime)
+
+    from eval.benchmark_assets import cmd_pipeline_assets
+
+    p_assets = sub.add_parser("pipeline-assets", help="只读补齐评测的数据库检查、整库映射及金标定位")
+    p_assets.add_argument("--stage", choices=("mysql", "corpus", "gold-map"), required=True)
+    p_assets.add_argument("--run", action="store_true", help="执行只读检查并生成本地新资产")
+    p_assets.add_argument("--out-dir", required=True)
+    p_assets.add_argument("--corpus-root", default="data_corpus")
+    p_assets.add_argument("--collection", default="research_reports_v3_full")
+    p_assets.add_argument("--qdrant-host", default="http://127.0.0.1:6333")
+    p_assets.add_argument("--dataset", default="")
+    p_assets.add_argument("--review", default="")
+    p_assets.add_argument("--sources", default="")
+    p_assets.add_argument("--sidecar", default="")
+    p_assets.add_argument("--sql-dump", default="database/训练数据库.sql")
+    p_assets.add_argument("--sql-reference", default="", help="独立参考单元格JSON，只做值比较不执行其中SQL")
+    p_assets.set_defaults(func=cmd_pipeline_assets)
+
+    from eval.foundation.foundation_closeout import cmd_foundation_closeout_prepare
+
+    p_foundation_closeout = sub.add_parser("foundation-closeout-prepare", help="离线收口证据、精选抽取参考和新预算提案")
+    for option in ("trace-dir", "extraction-dir", "comparison-dir", "pricing-dir", "reference", "out-dir"):
+        p_foundation_closeout.add_argument("--" + option, required=True)
+    p_foundation_closeout.set_defaults(func=cmd_foundation_closeout_prepare)
+
+    from eval.foundation.extraction_acceptance import cmd_extraction_execution_proposal
+
+    p_extraction_proposal = sub.add_parser("foundation-extraction-propose", help="提出固定14请求的受限执行配置，不授权真实调用")
+    for option in ("prepared-dir", "out-dir"):
+        p_extraction_proposal.add_argument("--" + option, required=True)
+    p_extraction_proposal.set_defaults(func=cmd_extraction_execution_proposal)
+
+    from eval.agent.agent_comparison import cmd_agent_comparison_prepare
+
+    p_agent_pair = sub.add_parser("agent-comparison-prepare", help="新快照上准备C0/C1全Agent配对与离线Mock，不授权付费")
+    for option in ("baseline-qualification", "dataset", "sql-snapshot", "source-manifest", "reference", "out-dir"):
+        p_agent_pair.add_argument("--" + option, required=True)
+    p_agent_pair.add_argument("--final-candidate", action="store_true", help="冻结F0/F1最终候选；共同开启表头修复与规则筛选、关闭按需选择")
+    p_agent_pair.set_defaults(func=cmd_agent_comparison_prepare)
+
+    from eval.foundation.foundation_execute import cmd_final_comparison_execute, cmd_foundation_execute
+
+    p_final_execute = sub.add_parser("agent-comparison-execute", help="最终F0/F1独立授权与执行；不复用旧范围，默认只预览")
+    p_final_execute.add_argument("--run", action="store_true")
+    p_final_execute.add_argument("--stage", choices=("authorize", "comparison"), required=True)
+    for option in ("preparation", "budget-proposal", "out-dir"):
+        p_final_execute.add_argument("--" + option, required=True)
+    p_final_execute.set_defaults(func=cmd_final_comparison_execute)
+
+    p_foundation_execute = sub.add_parser("foundation-execute", help="执行用户新批准的两份抽取及C0/C1共享预算比较")
+    p_foundation_execute.add_argument("--run", action="store_true")
+    p_foundation_execute.add_argument("--stage", choices=("authorize", "extraction", "comparison"), required=True)
+    p_foundation_execute.add_argument("--out-dir", required=True)
+    p_foundation_execute.set_defaults(func=cmd_foundation_execute)
+
+    from eval.retrieval.retrieval_routes import cmd_retrieval_routes
+
+    p_routes = sub.add_parser("retrieval-routes", help="无模型检索路线预检；不代表正式R0或Agent成绩")
+    route_actions = p_routes.add_subparsers(dest="action", required=True)
+    p_route_probe = route_actions.add_parser("probe", help="只读公开输入，构建词面与表级索引")
+    p_route_probe.add_argument("--protocol", required=True)
+    p_route_probe.add_argument("--out-dir", required=True)
+    p_route_probe.set_defaults(func=cmd_retrieval_routes)
+    p_route_audit = route_actions.add_parser("audit", help="独立进程读取参考，仅审计目标原表关联")
+    p_route_audit.add_argument("--run-dir", required=True)
+    p_route_audit.add_argument("--reference", required=True)
+    p_route_audit.set_defaults(func=cmd_retrieval_routes)
+    p_route_formal_audit = route_actions.add_parser("audit-formal", help="离线核验正式检索证据标注与配对增退，不生成回答")
+    for option in ("run-dir", "protocol", "reference", "annotations", "source-dir", "out-dir"):
+        p_route_formal_audit.add_argument("--" + option, required=True)
+    p_route_formal_audit.set_defaults(func=cmd_retrieval_routes)
+    p_route_prepare = route_actions.add_parser("prepare", help="离线核算正式检索调用、词表与独立预算；不执行付费请求")
+    p_route_prepare.add_argument("--protocol", required=True)
+    p_route_prepare.add_argument("--probe-dir", required=True)
+    p_route_prepare.add_argument("--pricing-file", required=True)
+    p_route_prepare.add_argument("--tokenizer-file")
+    p_route_prepare.add_argument("--out-dir", required=True)
+    p_route_prepare.set_defaults(func=cmd_retrieval_routes)
+    p_route_compare = route_actions.add_parser("compare", help="同题混合检索组件比较；默认仅Mock，真实调用需独立S2资格")
+    p_route_compare.add_argument("--protocol", required=True)
+    p_route_compare.add_argument("--probe-dir", required=True)
+    p_route_compare.add_argument("--budget-file", required=True)
+    p_route_compare.add_argument("--execution", choices=["mock", "live"], default="mock")
+    p_route_compare.add_argument("--tokenizer-file")
+    p_route_compare.add_argument("--reuse-run", help="复用已校验中止轮的文档向量；预算须绑定旧轮及累计消耗")
+    p_route_compare.add_argument(
+        "--schedule", choices=["independent", "fail_fast"], default="independent",
+        help="默认先完成R0和T；fail_fast仅用于复现旧轮执行顺序",
+    )
+    p_route_compare.add_argument("--out-dir", required=True)
+    p_route_compare.set_defaults(func=cmd_retrieval_routes)
+
+    from eval.optimization.optimization_prepare import cmd_optimization_prepare
+
+    p_optimization = sub.add_parser("optimization-prepare", help="求职专项证据与开发集离线准备，不运行模型")
+    p_optimization.add_argument("--out-dir", required=True, help="不存在的新本地输出目录")
+    p_optimization.set_defaults(func=cmd_optimization_prepare)
+
+    from eval.optimization.optimization_mapping import cmd_optimization_mapping
+
+    p_mapping = sub.add_parser("optimization-mapping", help="本地快照行表映射与评分金标机械核验，不调用模型")
+    mapping_actions = p_mapping.add_subparsers(dest="stage", required=True)
+    p_mapping_corpus = mapping_actions.add_parser("corpus")
+    p_mapping_corpus.add_argument("--corpus-root", required=True)
+    p_mapping_corpus.add_argument("--cache-path", required=True)
+    p_mapping_corpus.add_argument("--collection", default="research_reports_v3_full")
+    p_mapping_corpus.add_argument("--out-dir", required=True)
+    p_mapping_corpus.set_defaults(func=cmd_optimization_mapping)
+    p_mapping_gold = mapping_actions.add_parser("gold")
+    for option in ("prepared-dir", "reviewed-dir", "sidecar", "out-dir"):
+        p_mapping_gold.add_argument("--" + option, required=True)
+    p_mapping_gold.set_defaults(func=cmd_optimization_mapping)
+    p_mapping_audit = mapping_actions.add_parser("audit")
+    for option in ("sidecar", "gold-mapping", "out-dir"):
+        p_mapping_audit.add_argument("--" + option, required=True)
+    p_mapping_audit.set_defaults(func=cmd_optimization_mapping)
+
+    from eval.optimization.optimization_replay import cmd_optimization_replay
+
+    p_optimization_replay = sub.add_parser("optimization-offline-replay", help="五组真实规划器与检索接线的合成离线回放")
+    p_optimization_replay.add_argument("--out-dir", required=True)
+    p_optimization_replay.set_defaults(func=cmd_optimization_replay)
+
+    from eval.optimization.optimization_scoring import cmd_optimization_scoring
+
+    p_scoring = sub.add_parser(
+        "optimization-scoring", help="修订两道开发题口径并生成原表覆盖与AND/OR证据组评分副本",
+    )
+    for option in ("prepared-dir", "reviewed-dir", "sidecar", "gold-mapping", "out-dir"):
+        p_scoring.add_argument("--" + option, required=True)
+    p_scoring.set_defaults(func=cmd_optimization_scoring)
+
+    from eval.optimization.optimization_runtime_replay import cmd_optimization_runtime_replay
+
+    p_runtime_replay = sub.add_parser(
+        "optimization-runtime-replay", help="离线验收本批预算、同池精排和产品链路轨迹，不产生真实业务成绩",
+    )
+    p_runtime_replay.add_argument("--out-dir", required=True)
+    p_runtime_replay.set_defaults(func=cmd_optimization_runtime_replay)
+
+    from eval.optimization.optimization_joint_replay import cmd_optimization_joint_replay
+
+    p_joint_replay = sub.add_parser(
+        "optimization-joint-replay", help="J2与单／多Agent实际工具材料的合成离线接线验收",
+    )
+    p_joint_replay.add_argument("--out-dir", required=True)
+    p_joint_replay.set_defaults(func=cmd_optimization_joint_replay)
+
+    from eval.optimization.optimization_holdout_budget import cmd_optimization_holdout_budget
+
+    p_holdout_budget = sub.add_parser(
+        "optimization-holdout-budget", help="仅用历史开发用量估算原定两项留出预算，不开封或调用模型",
+    )
+    for option in ("agent-estimate", "retrieval-run", "out-dir"):
+        p_holdout_budget.add_argument("--" + option, required=True)
+    p_holdout_budget.set_defaults(func=cmd_optimization_holdout_budget)
+
+    from eval.optimization.optimization_holdout import cmd_optimization_holdout
+
+    p_joint_holdout = sub.add_parser("optimization-holdout", help="共同冻结并采集J0/J2与A1/A2留出；不读参考")
+    joint_holdout_actions = p_joint_holdout.add_subparsers(dest="action", required=True)
+    p_holdout_prepare = joint_holdout_actions.add_parser("prepare")
+    for option in (
+        "out-dir", "public-tasks", "corpus-sidecar", "sql-snapshot", "prices-dir",
+        "acceptance", "approval-text", "approval-date",
+    ):
+        p_holdout_prepare.add_argument("--" + option, required=True)
+    p_holdout_prepare.add_argument("--sealed-reference", action="append", required=True)
+    p_holdout_prepare.set_defaults(func=cmd_optimization_holdout)
+    p_holdout_run = joint_holdout_actions.add_parser("run")
+    p_holdout_run.add_argument("--binding-dir", required=True)
+    p_holdout_run.set_defaults(func=cmd_optimization_holdout)
+
+    from eval.optimization.optimization_holdout_results import cmd_optimization_holdout_results
+
+    p_holdout_results = sub.add_parser(
+        "optimization-holdout-results", help="联合封存后离线计分检索并导出两组Agent Markdown复核",
+    )
+    p_holdout_results.add_argument("--binding-dir", required=True)
+    p_holdout_results.add_argument("--out-dir", required=True)
+    p_holdout_results.set_defaults(func=cmd_optimization_holdout_results)
+
+    from eval.optimization.optimization_holdout_results import cmd_optimization_holdout_review
+
+    p_holdout_review = sub.add_parser(
+        "optimization-holdout-review", help="只读校验并导入人工确认的80份留出评分，不调用模型",
+    )
+    for option in ("review-dir", "binding-dir", "out-dir", "reviewer", "reviewed-at", "confirmation-text"):
+        p_holdout_review.add_argument("--" + option, required=True)
+    p_holdout_review.set_defaults(func=cmd_optimization_holdout_review)
+
+    from eval.optimization.optimization_schedule_replay import cmd_optimization_schedule_replay
+
+    p_schedule_replay = sub.add_parser(
+        "optimization-schedule-replay", help="独立组别调度、逐轮计时和预算停止的离线验收，不调用真实模型",
+    )
+    p_schedule_replay.add_argument("--out-dir", required=True)
+    p_schedule_replay.set_defaults(func=cmd_optimization_schedule_replay)
+
+    from eval.optimization.optimization_preflight import cmd_optimization_preflight
+
+    p_optimization_preflight = sub.add_parser(
+        "optimization-preflight", help="绑定本批固定快照，在线只读核对Qdrant与MySQL四表，不调用模型",
+    )
+    for option in ("corpus-sidecar", "sql-snapshot", "out-dir"):
+        p_optimization_preflight.add_argument("--" + option, required=True)
+    p_optimization_preflight.set_defaults(func=cmd_optimization_preflight)
+
+    from eval.optimization.optimization_factory import cmd_optimization_factory
+
+    p_optimization_factory = sub.add_parser(
+        "optimization-factory", help="真实专用产品实例及SQLite隔离预检，仅允许本机Qdrant元信息读取",
+    )
+    p_optimization_factory.add_argument("--out-dir", required=True)
+    p_optimization_factory.set_defaults(func=cmd_optimization_factory)
+
+    from eval.optimization.optimization_binding import cmd_optimization_bind
+    from eval.optimization.optimization_pilot import cmd_optimization_pilot
+
+    p_optimization_bind = sub.add_parser(
+        "optimization-bind", help="核对官方价格并绑定本批公开输入、配置和代码，生成未批准小样预算",
+    )
+    for option in (
+        "prepared-dir", "scored-dir", "reviewed-dir", "sidecar", "online-preflight", "factory-preflight", "out-dir",
+    ):
+        p_optimization_bind.add_argument("--" + option, required=True)
+    p_optimization_bind.add_argument("--compact-tool-payload", action="store_true")
+    p_optimization_bind.add_argument("--price-snapshot-dir", help="复用已绑定本地价格快照，不访问外网")
+    p_optimization_bind.set_defaults(func=cmd_optimization_bind)
+    p_optimization_pilot = sub.add_parser(
+        "optimization-pilot", help="仅执行本批新预算明确批准的连通与开发小样，拒绝自动扩大",
+    )
+    p_optimization_pilot.add_argument("--binding-dir", required=True)
+    p_optimization_pilot.add_argument("--approval-file", required=True)
+    p_optimization_pilot.add_argument("--compact-tool-payload", action="store_true")
+    p_optimization_pilot.set_defaults(func=cmd_optimization_pilot)
+
+    from eval.optimization.optimization_development import cmd_optimization_development
+
+    p_development = sub.add_parser(
+        "optimization-development", help="完整开发比较：先离线准备预算，再经新批准采集120＋100组，不开留出",
+    )
+    p_development_actions = p_development.add_subparsers(dest="action", required=True)
+    p_development_prepare = p_development_actions.add_parser("prepare", help="从完整小样核算并生成未批准的正式开发绑定")
+    p_development_prepare.add_argument("--pilot-binding-dir", required=True)
+    p_development_prepare.add_argument("--out-dir", required=True)
+    p_development_prepare.set_defaults(func=cmd_optimization_development)
+    p_development_run = p_development_actions.add_parser("run", help="只执行本次完整开发明确批准的固定调度")
+    p_development_run.add_argument("--binding-dir", required=True)
+    p_development_run.add_argument("--approval-file", required=True)
+    p_development_run.set_defaults(func=cmd_optimization_development)
+
+    from eval.optimization.optimization_results import cmd_optimization_results
+
+    p_results = sub.add_parser("optimization-results", help="正式开发检索离线计分及五组Markdown人工评分")
+    p_results_actions = p_results.add_subparsers(dest="action", required=True)
+    p_results_prepare = p_results_actions.add_parser("prepare", help="校验原件、统计检索并导出100份回答")
+    p_results_prepare.add_argument("--binding-dir", required=True)
+    p_results_prepare.add_argument("--out-dir", required=True)
+    p_results_prepare.set_defaults(func=cmd_optimization_results)
+    p_results_import = p_results_actions.add_parser("import-review", help="校验并导入人工完成的100份回答评分")
+    for option in ("review-dir", "out-dir", "reviewer", "reviewed-at"):
+        p_results_import.add_argument("--" + option, required=True)
+    p_results_import.set_defaults(func=cmd_optimization_results)
+
+    from eval.retrieval.retrieval_gap_prepare import cmd_retrieval_representation_prepare
+
+    p_representation = sub.add_parser("retrieval-representation-prepare", help="冻结20题同池三表示与未批准预算，不调用模型")
+    p_representation.add_argument("--binding-dir", required=True)
+    p_representation.add_argument("--out-dir", required=True)
+    p_representation.add_argument("--pool-source", choices=("original", "exact"), default="original", help="旧R4候选池或已完成的新向量exact候选池")
+    p_representation.set_defaults(func=cmd_retrieval_representation_prepare)
+
+    from eval.retrieval.retrieval_search_comparison import cmd_retrieval_search_comparison
+
+    p_search_pair = sub.add_parser("retrieval-search-comparison", help="获批20题新向量默认/exact配对，绑定、采集、评分分离")
+    p_search_pair.add_argument("action", choices=("prepare", "run", "score"))
+    p_search_pair.add_argument("--binding-dir", required=True)
+    p_search_pair.add_argument("--out-dir", default="")
+    p_search_pair.add_argument("--approval-text", default="")
+    p_search_pair.add_argument("--approval-date", default="")
+    p_search_pair.set_defaults(func=cmd_retrieval_search_comparison)
+
+    from eval.retrieval.retrieval_representation_comparison import cmd_retrieval_representation_comparison
+
+    p_representation_run = sub.add_parser("retrieval-representation-comparison", help="同池三表示：准备、独立授权、执行与离线计分")
+    p_representation_run.add_argument("action", choices=("prepare", "approve", "run", "score"))
+    p_representation_run.add_argument("--binding-dir", required=True)
+    p_representation_run.add_argument("--out-dir", default="")
+    p_representation_run.add_argument("--approval-text", default="")
+    p_representation_run.add_argument("--approval-date", default="")
+    p_representation_run.set_defaults(func=cmd_retrieval_representation_comparison)
+
+    from eval.retrieval.retrieval_product_replay import cmd_retrieval_product_replay
+
+    p_product_replay = sub.add_parser("retrieval-product-replay", help="离线验收冻结候选在真实产品原表恢复及精排上下文方法的适配")
+    p_product_replay.add_argument("--prepared-dir", required=True)
+    p_product_replay.add_argument("--out-dir", required=True)
+    p_product_replay.set_defaults(func=cmd_retrieval_product_replay)
+
+    from eval.retrieval.retrieval_product_preflight import cmd_retrieval_product_preflight
+
+    p_product_preflight = sub.add_parser(
+        "retrieval-product-preflight", help="完整产品query离线接线预检及四组比较协议草案，零模型调用",
+    )
+    for option in ("search-dir", "public-tasks", "out-dir"):
+        p_product_preflight.add_argument("--" + option, required=True)
+    p_product_preflight.set_defaults(func=cmd_retrieval_product_preflight)
+
+    from eval.retrieval.retrieval_product_comparison import cmd_retrieval_product_comparison
+
+    p_product_comparison = sub.add_parser(
+        "retrieval-product-comparison", help="真实产品四组比较独立绑定、批准、核验及采集；准备不调用模型",
+    )
+    product_actions = p_product_comparison.add_subparsers(dest="action", required=True)
+    p_product_probe = product_actions.add_parser("offline-probe")
+    p_product_probe.add_argument("--out-dir", required=True)
+    p_product_probe.set_defaults(func=cmd_retrieval_product_comparison)
+    p_product_final = product_actions.add_parser("offline-final")
+    for option in ("prepared-dir", "out-dir"):
+        p_product_final.add_argument("--" + option, required=True)
+    p_product_final.set_defaults(func=cmd_retrieval_product_comparison)
+    p_product_prepare = product_actions.add_parser("prepare")
+    for option in ("preflight-dir", "prices-dir", "out-dir"):
+        p_product_prepare.add_argument("--" + option, required=True)
+    p_product_prepare.add_argument(
+        "--mode", choices=("four_arm", "metric_row_patch", "final_retrieval"), default="four_arm",
+        help="比较协议；metric_row_patch只切换旧版与修复版指标行匹配器",
+    )
+    p_product_prepare.set_defaults(func=cmd_retrieval_product_comparison)
+    for action in ("verify", "approve", "run"):
+        command = product_actions.add_parser(action)
+        command.add_argument("--prepared-dir", required=True)
+        if action == "approve":
+            command.add_argument("--approval-text", required=True)
+            command.add_argument("--approval-date", required=True)
+        command.set_defaults(func=cmd_retrieval_product_comparison)
+
+    from eval.retrieval.retrieval_product_scores import cmd_retrieval_product_scores
+
+    p_product_scores = sub.add_parser("retrieval-product-score", help="冻结产品四组原件后的独立离线计分，零模型调用")
+    for option in ("prepared-dir", "gold-dir", "out-dir"):
+        p_product_scores.add_argument("--" + option, required=True)
+    p_product_scores.set_defaults(func=cmd_retrieval_product_scores)
+
+    from eval.retrieval.retrieval_delivery_audit import cmd_retrieval_delivery_audit
+
+    p_delivery = sub.add_parser("retrieval-delivery-audit", help="用历史排序离线诊断选中原表的生成材料可见性，不调用模型")
+    for option in ("prepared-dir", "rerank-dir", "gold-dir", "out-dir"):
+        p_delivery.add_argument("--" + option, required=True)
+    p_delivery.add_argument("--delivery-variants", action="store_true", help="对三种历史排序公平比较两项交付开关的四种组合")
+    p_delivery.add_argument("--baseline-dir", default="", help="核验原第50批材料与选择逐项保持一致")
+    p_delivery.set_defaults(func=cmd_retrieval_delivery_audit)
+
+    from eval.expanded import register_expanded
+
+    register_expanded(sub)
 
     p_rep = sub.add_parser("report", help="聚合最新证据生成评估报告")
     p_rep.add_argument("--out", default="docs/评估报告.md", help="输出路径（默认 docs/评估报告.md）")

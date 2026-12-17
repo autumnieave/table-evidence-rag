@@ -215,12 +215,12 @@ def log_fallback(
 
             recorder = get_stats()
         except Exception as exc:  # noqa: BLE001
-            logger.warning("兜底话术统计器不可用（跳过事件记录）: %s", exc)
+            logger.warning("兜底话术统计器不可用（跳过事件记录，error_type=%s）", type(exc).__name__)
             return
     try:
         recorder.record_fallback(template_id, template_category(template_id), detail)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("兜底话术事件落盘失败（不影响主流程）: %s", exc)
+        logger.warning("兜底话术事件落盘失败（不影响主流程，error_type=%s）", type(exc).__name__)
 
 
 __all__ = [

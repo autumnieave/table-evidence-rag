@@ -89,7 +89,7 @@ class SQLiteMemoryStore(MemoryStore):
                 (user_id,),
             ).fetchone()
         except sqlite3.Error as e:
-            logger.warning("SQLite 读取失败(user_id=%s): %s", user_id, e)
+            logger.warning("SQLite 读取失败（error_type=%s）", type(e).__name__)
             return None
         if not row:
             return None
@@ -100,7 +100,7 @@ class SQLiteMemoryStore(MemoryStore):
         try:
             return json.loads(payload)
         except (TypeError, ValueError) as e:
-            logger.warning("SQLite 快照解析失败(user_id=%s): %s", user_id, e)
+            logger.warning("SQLite 快照解析失败（error_type=%s）", type(e).__name__)
             return None
 
     def set(self, user_id: str, data: Dict[str, Any], ttl: Optional[int] = None) -> None:
@@ -116,7 +116,7 @@ class SQLiteMemoryStore(MemoryStore):
             )
             self._conn().commit()
         except sqlite3.Error as e:
-            logger.warning("SQLite 写入失败(user_id=%s): %s", user_id, e)
+            logger.warning("SQLite 写入失败（error_type=%s）", type(e).__name__)
 
     def delete(self, user_id: str) -> None:
         """删除快照"""
@@ -124,7 +124,7 @@ class SQLiteMemoryStore(MemoryStore):
             self._conn().execute("DELETE FROM conversation_memory WHERE user_id = ?", (user_id,))
             self._conn().commit()
         except sqlite3.Error as e:
-            logger.warning("SQLite 删除失败(user_id=%s): %s", user_id, e)
+            logger.warning("SQLite 删除失败（error_type=%s）", type(e).__name__)
 
     def close(self) -> None:
         """关闭当前线程连接"""
@@ -155,14 +155,14 @@ class RedisMemoryStore(MemoryStore):
         try:
             payload = self.client.get(f"conversation:{user_id}")
         except Exception as e:  # noqa: BLE001
-            logger.warning("Redis 读取失败(user_id=%s): %s", user_id, e)
+            logger.warning("Redis 读取失败（error_type=%s）", type(e).__name__)
             return None
         if not payload:
             return None
         try:
             return json.loads(payload)
         except (TypeError, ValueError) as e:
-            logger.warning("Redis 快照解析失败(user_id=%s): %s", user_id, e)
+            logger.warning("Redis 快照解析失败（error_type=%s）", type(e).__name__)
             return None
 
     def set(self, user_id: str, data: Dict[str, Any], ttl: Optional[int] = None) -> None:
@@ -173,13 +173,13 @@ class RedisMemoryStore(MemoryStore):
             else:
                 self.client.set(f"conversation:{user_id}", json.dumps(data, ensure_ascii=False))
         except Exception as e:  # noqa: BLE001
-            logger.warning("Redis 写入失败(user_id=%s): %s", user_id, e)
+            logger.warning("Redis 写入失败（error_type=%s）", type(e).__name__)
 
     def delete(self, user_id: str) -> None:
         try:
             self.client.delete(f"conversation:{user_id}")
         except Exception as e:  # noqa: BLE001
-            logger.warning("Redis 删除失败(user_id=%s): %s", user_id, e)
+            logger.warning("Redis 删除失败（error_type=%s）", type(e).__name__)
 
     def close(self) -> None:
         try:
@@ -209,13 +209,13 @@ def create_memory_store(
         try:
             return RedisMemoryStore(url=redis_url, ttl=ttl)
         except Exception as e:  # noqa: BLE001
-            logger.warning("Redis 记忆后端初始化失败，降级为纯内存: %s", e)
+            logger.warning("Redis 记忆后端初始化失败，降级为纯内存（error_type=%s）", type(e).__name__)
             return None
     if b == "sqlite":
         try:
             return SQLiteMemoryStore(db_path=db_path, ttl=ttl)
         except Exception as e:  # noqa: BLE001
-            logger.warning("SQLite 记忆后端初始化失败，降级为纯内存: %s", e)
+            logger.warning("SQLite 记忆后端初始化失败，降级为纯内存（error_type=%s）", type(e).__name__)
             return None
     logger.warning("未知记忆后端 %r，降级为纯内存", backend)
     return None

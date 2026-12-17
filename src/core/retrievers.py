@@ -13,6 +13,87 @@ from collections import Counter
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from core.interfaces import IRetriever
+from filters.entity_gate import code_matches, query_entities
+from filters.row_match import extract_query_metrics, metric_matches
+from core.weekly_evidence import weekly_anchor_indices
+
+
+def explicit_report_indices(query: str, documents: Sequence[Dict[str, Any]]) -> Optional[List[int]]:
+    """按问题书名号中的完整报告名匹配索引来源；无书名号返回None，未匹配返回空列表。"""
+    def normalize(title: str) -> str:
+        return re.sub(r"\s+", "", re.sub(r"\.(?:md|pdf)$", "", title.strip(), flags=re.IGNORECASE)).replace("：", ":")
+
+    titles = {normalize(title) for title in re.findall(r"《([^《》]+)》", query)}
+    if not titles:
+        return None
+    indices = []
+    for index, document in enumerate(documents):
+        payload = document.get("payload") or {}
+        source = str(payload.get("source") or payload.get("paper_path") or payload.get("file_path") or "")
+        names = {
+            normalize(path.strip().replace("\\", "/").rsplit("/", 1)[-1])
+            for path in re.split(r"[;；]", source) if path.strip()
+        }
+        if names and names <= titles:
+            indices.append(index)
+    return indices
+
+
+def exact_metric_row_indices(query: str, documents: Sequence[Dict[str, Any]]) -> List[int]:
+    """返回显式公司、年份列及行首指标同时吻合的既有表行下标，不从正文猜测主体。"""
+    question = re.sub(r"\s+", "", query).casefold()
+    years = set(re.findall(r"(?<!\d)(?:19|20)\d{2}(?!\d)", question))
+    if not years:
+        return []
+    vocabulary = {
+        str((document.get("payload") or {}).get("stockName")
+            or (document.get("payload") or {}).get("stock_name") or "").strip()
+        for document in documents
+    } - {""}
+    names, codes = query_entities(query, vocabulary)
+    if not names and not codes:
+        return []
+    metrics = extract_query_metrics(query)
+    if not metrics:
+        return []
+    indices = []
+    for index, document in enumerate(documents):
+        payload = document.get("payload") or {}
+        if not payload.get("is_table_row"):
+            continue
+        name = str(payload.get("stockName") or payload.get("stock_name") or "").strip()
+        code = payload.get("stockCode") or payload.get("stock_code")
+        if name not in names and not any(code_matches(code, wanted) for wanted in codes):
+            continue
+        content = str(payload.get("content") or "")
+        label = re.split(r"[;；\n]", content, maxsplit=1)[0]
+        label = re.split(r"[:：]", label, maxsplit=1)[-1].strip()
+        if not _exact_metric_row_matches(label, metrics):
+            continue
+        if not any(re.search(
+            rf"(?:^|[;；|])\s*{year}(?:[aAeE]|年)?\s*[:：|]", content,
+        ) for year in years):
+            continue
+        indices.append(index)
+    return indices
+
+
+def _exact_metric_row_matches(label: str, metrics: Sequence[str]) -> bool:
+    """匹配行首指标，兼容估值缩写、单位后缀和表格分类前缀。"""
+    value = str(label or "").strip()
+    compact = re.sub(r"\s+", "", value).upper()
+    aliases = (
+        ("市净率", "PB"), ("P/B", "PB"), ("P／B", "PB"),
+        ("市盈率", "PE"), ("P/E", "PE"), ("P／E", "PE"),
+    )
+    for alias, canonical in aliases:
+        if alias in compact:
+            return any(metric_matches(canonical, metric) for metric in metrics)
+    value = re.sub(
+        r"\s*[（(](?:倍|元|万元|百万元|亿元|%|％|吨|股)[）)]\s*$", "", value,
+        flags=re.IGNORECASE,
+    )
+    return any(metric_matches(value, metric) for metric in metrics)
 
 
 class HandwrittenRetriever(IRetriever):
@@ -228,10 +309,37 @@ class HybridRetriever(IRetriever):
         topk_vector / topk_bm25 卡死（#8 调优发现：K=100/200 时混合路结果一致）。
         """
         limit = top_k if top_k is not None else self.top_k
+        source_indices = explicit_report_indices(query, getattr(self.bm25_retriever, "docs", []))
+        if source_indices is not None:
+            from utils.observability import get_trace
+
+            trace = get_trace()
+            if trace is not None:
+                trace.extra["named_report_retrieval"] = {
+                    "explicit_title_count": len(set(re.findall(r"《([^《》]+)》", query))),
+                    "matched_index_chunks": len(source_indices),
+                    "source_constraint_applied": True,
+                }
+            if not source_indices:
+                return []
         vector_results = self.vector_retriever.retrieve(
             query, query_filter=query_filter, top_k=max(self.topk_vector, limit)
         )
-        bm25_results = self.bm25_retriever.retrieve(query, top_k=max(self.topk_bm25, limit))
+        if source_indices is None:
+            bm25_results = self.bm25_retriever.retrieve(query, top_k=max(self.topk_bm25, limit))
+        else:
+            source_keys = {self._doc_key(self.bm25_retriever.docs[index]) for index in source_indices}
+            vector_results = [item for item in vector_results if self._doc_key(item) in source_keys]
+            bm25_results = self.bm25_retriever.retrieve(
+                query, top_k=max(self.topk_bm25, limit), candidate_indices=source_indices,
+            )
+        exact_indices = exact_metric_row_indices(query, getattr(self.bm25_retriever, "docs", []))
+        if source_indices is not None:
+            allowed = set(source_indices)
+            exact_indices = [index for index in exact_indices if index in allowed]
+        exact_results = self.bm25_retriever.retrieve(
+            query, top_k=limit, candidate_indices=exact_indices,
+        ) if exact_indices else []
         merged: Dict[Any, Dict[str, Any]] = {}
         for rank, item in enumerate(vector_results):
             key = self._doc_key(item)
@@ -245,6 +353,12 @@ class HybridRetriever(IRetriever):
             entry = merged.setdefault(
                 key,
                 {"id": item.get("id"), "score": 0.0, "payload": item.get("payload", {})},
+            )
+            entry["score"] += 1.0 / (self.rrf_k + rank + 1)
+        for rank, item in enumerate(exact_results):
+            key = self._doc_key(item)
+            entry = merged.setdefault(
+                key, {"id": item.get("id"), "score": 0.0, "payload": item.get("payload", {})},
             )
             entry["score"] += 1.0 / (self.rrf_k + rank + 1)
         results = sorted(merged.values(), key=lambda x: x["score"], reverse=True)
@@ -262,5 +376,29 @@ class HybridRetriever(IRetriever):
                     ordered.append(d)
                     if len(ordered) >= limit:
                         break
-                return ordered[:limit]
+                results = ordered
+        if exact_results:
+            from utils.observability import get_trace
+
+            exact_keys = {self._doc_key(item) for item in exact_results}
+            exact_first = [merged[self._doc_key(item)] for item in exact_results]
+            results = exact_first + [item for item in results if self._doc_key(item) not in exact_keys]
+            trace = get_trace()
+            if trace is not None:
+                trace.extra["exact_metric_row_retrieval"] = {
+                    "matched_rows": len(exact_indices),
+                    "returned_rows": len(exact_first),
+                    "scope": "explicit_entity_metric_year_column",
+                }
+        if source_indices is not None:
+            anchors = weekly_anchor_indices(query, self.bm25_retriever.docs, source_indices)
+            anchor_keys = {self._doc_key(self.bm25_retriever.docs[index]) for index in anchors}
+            reserved = []
+            for index in anchors:
+                document = self.bm25_retriever.docs[index]
+                item = merged.get(self._doc_key(document))
+                reserved.append(item if item is not None else {
+                    **document, "score": 0.0, "evidence_selection": "weekly_anchor",
+                })
+            results = reserved + [item for item in results if self._doc_key(item) not in anchor_keys]
         return results[:limit]

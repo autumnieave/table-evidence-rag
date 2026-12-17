@@ -1,12 +1,30 @@
-﻿name: CI
+name: CI
 
 on:
   push:
     branches: [master]
   pull_request:
     branches: [master]
+  workflow_dispatch:
 
 jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: qa-frontend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: qa-frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint -- --max-warnings=0
+      - run: npm test
+      - run: npm run build
+
   test:
     runs-on: ubuntu-latest
     steps:
@@ -18,14 +36,25 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install -r requirements-dev.txt
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: Lint
+        run: ruff check . --output-format=github
 
       - name: Run unit tests
         run: |
-          pytest tests/ -v --tb=short \
-            --cov=src/core --cov=src/tools/sql_guard.py --cov=src/tools/sql_validator.py \
-            --cov=src/pipelines/citation_validator.py --cov=src/utils/query_cache.py \
+          python -X utf8 -m pytest tests/ -q --tb=short \
+            --cov=src/core --cov=tools.sql_guard --cov=tools.sql_validator \
+            --cov=pipelines.citation_validator --cov=utils.query_cache \
             --cov-report=term-missing --cov-fail-under=80
+
+      - name: Validate golden subset
+        if: vars.ENABLE_LAYER2 == 'true'
+        run: python scripts/ci_golden_subset.py --subset-size 20 --json-out 训练结果数据/ci_golden_subset.json
+
+      - name: Upload quality report
+        if: vars.ENABLE_LAYER2 == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-quality-report
+          path: 训练结果数据/ci_golden_subset.json

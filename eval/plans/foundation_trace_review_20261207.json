@@ -1,0 +1,62 @@
+{
+  "review_kind": "assistant_semantic_audit_not_human_signoff",
+  "run_manifest_sha256": "11ce30cb87614473cc0b3687285db1cd094916dc053adbcb62100d9057ee63e2",
+  "tasks": {
+    "HOLD01": {
+      "finding": "旧R0缺日期，但全Agent B0的同源工具原件及原答已含统计区间；该请求走确定性周度回答，没有调用RAG生成器。不能把旧R0缺口迁移为Agent基线缺口。",
+      "current_runtime_limit": "仅认证12月4日历史原件；当前默认链路仍须在新运行中采集。",
+      "quotes": [
+        {"layer": "research_tool_result", "text": "2025年2月5日至2025年2月14日"},
+        {"layer": "answer", "text": "当周涨跌幅 12.54%"},
+        {"layer": "answer", "text": "2025年2月5日至2025年2月14日"}
+      ]
+    },
+    "HOLD13": {
+      "finding": "生成器实际参数中有中药整行18.66和17.75，但该行无PE年份列表头；原答因不能绑定列名而拒答。原值召回不等于字段关系完整，不据此判模型看到完整表仍读错。",
+      "current_runtime_limit": "保存的是生成器参数，未保存供应商HTTP正文；表头缺失判断限本轮所审上下文。",
+      "quotes": [
+        {"layer": "generator_input", "text": "中药  -12.46%  4.41%  3.14%  3.92%  -3.76%  -9.08%  -1.70%  2.27%  16.29%  4.05%  1.69%  -3.20%  -6.62%  -1.15%  18.66  17.75  1.19  1.20"},
+        {"layer": "answer", "text": "未提供"}
+      ]
+    },
+    "HOLD14": {
+      "finding": "目标产品、证号和公司进入生成器参数，但源PDF本身注册人/证号表头错置；原答按类型恢复值却未明示原表冲突。属于源冲突表达风险，不是目标行完全没有召回。",
+      "current_runtime_limit": "不代替监管登记独立核验，也不据此给当前Agent或本题整篇答案重新评分。",
+      "quotes": [
+        {"layer": "generator_input", "text": "序号: 1; 注册人名字: 国械注准20253010788; 注册证编号: 四川锦江电子医疗器械科技股份有限公司; 产品名称: 一次性使用磁定位压力监测脉冲电场消融导管"},
+        {"layer": "answer", "text": "**注册人**：四川锦江电子医疗器械科技股份有限公司"},
+        {"layer": "answer", "text": "**注册证编号**：国械注准 20253010788"}
+      ]
+    },
+    "HOLD25": {
+      "finding": "同源工具返回两家精确表值及区间，确定性周度契约只放行南模42.48，南新被原值冲突检查阻断；Agent还误派了无法查行情涨跌幅的财务工具。无RAG生成事件，不能归因于生成模型算错。",
+      "current_runtime_limit": "精度误杀原因结合已有评分审计和正文整数/精确表值核对，不把本程序的字串命中当作语义正确率。",
+      "quotes": [
+        {"layer": "research_tool_result", "text": "本周表现: 42.48%"},
+        {"layer": "research_tool_result", "text": "本周表现: -18.50%"},
+        {"layer": "answer", "text": "南新制药的同周原值存在冲突"},
+        {"layer": "answer", "text": "库内暂未收录「涨跌幅」"}
+      ]
+    },
+    "HOLD26": {
+      "finding": "同源工具已返回康惠33.12%和无锡晶海-24.41%，但周度契约facts为空，两家公司均被原值冲突检查阻断；没有RAG生成事件。属于证据提升/精度策略导致的误拒答，不是基础数值未召回。",
+      "current_runtime_limit": "实际现版本是否仍同样误杀须新运行记录；旧回答及旧评分不回写。",
+      "quotes": [
+        {"layer": "research_tool_result", "text": "本周表现: 33.12%"},
+        {"layer": "research_tool_result", "text": "本周表现: -24.41%"},
+        {"layer": "answer", "text": "康惠制药的同周原值存在冲突"},
+        {"layer": "answer", "text": "无锡晶海的同周原值存在冲突"}
+      ]
+    },
+    "HOLD30": {
+      "finding": "全Agent B0的两个研究子任务已分别返回39.99%、-16.11%及各自区间，原答也保留两期原值和日期；子查询各自只查原值，最终没有跨工具56.10个百分点关系。是规划拆分/跨工具计算缺口，不再按旧R0缺日期归因。",
+      "current_runtime_limit": "旧候选后续另有日期退化，不能与本B0逐项拼接；完整Agent原始供应商正文未采集，后续强制记录。",
+      "quotes": [
+        {"layer": "research_tool_result", "text": "2025年7月28日至2025年8月3日"},
+        {"layer": "research_tool_result", "text": "2025年8月4日至2025年8月8日"},
+        {"layer": "answer", "text": "当周涨跌幅 39.99%"},
+        {"layer": "answer", "text": "当周涨跌幅 -16.11%"}
+      ]
+    }
+  }
+}

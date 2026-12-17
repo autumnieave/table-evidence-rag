@@ -7,7 +7,7 @@
 - IReranker：问题 + 候选文档 → 精排结果（[{index, relevance_score, document?}, ...]）
 - IGenerator：问题 + 上下文 + 历史 → 答案文本（支持流式）
 
-约定：手写链路为默认实现，LangChain 检索器 / LCEL 为实验链路（见 docs/ARCHITECTURE.md 差距清单 #3）。
+约定：检索与生成实现由配置选择，调用关系见 docs/架构总览.md。
 """
 from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 

@@ -2,11 +2,18 @@
 
 本文件为 AI 编码代理提供项目速览与开发约束，修改代码前请先阅读。
 
+## 当前入口与文档状态（2026-12-16）
+
+- 前端固定使用`mode=agent`；研报RAG与财务SQL是Agent内部工具。后端保留`mode=rag`及`RAGPipeline.query()`，供工具、CLI和组件回归使用，不应据旧说明删掉兼容实现。
+- 当前项目说明以根`README.md`、`docs/架构总览.md`、`docs/评估报告/项目效果总报告.md`为阅读入口；目录分类见`docs/README.md`。
+- `docs/modules/` 描述各模块实现，`docs/experiments/` 与 `docs/evidence/` 保留对照实验和历史证据；实验中的配置、版本和待办只适用于各自日期。
+- 2026-12-04的60题使用45题直接RAG、15题Agent；30题配对全部为RAG组件比较，不作为统一前端Agent成功率或编排消融。
+
 ## 项目一句话
 
 RAG 金融研报智能问数系统：基于检索增强生成（RAG）的上市公司研报问答系统，支持手写 / LangChain 检索器 / LCEL 三种链路，Agent 多步推理、多轮澄清对话与增量索引更新。
 
-## 模块结构速览（10 个核心模块）
+## 模块结构速览
 
 | 模块 | 职责（一句话） |
 | --- | --- |
@@ -25,8 +32,8 @@ RAG 金融研报智能问数系统：基于检索增强生成（RAG）的上市�
 | `src/pipelines/` | `RAGPipeline`：全流程编排（build_index / query / agent_query / conversational_query / 增量插入） |
 | `scripts/` | 交互式问答入口：`interactive_mode` / `main`（含 CLI 参数解析） |
 | `src/app/` | FastAPI 入口包：`api.py`（路由/SSE/静态挂载）、`schemas.py`（请求响应模型）；`uvicorn app.api:app` |
-| `src/tools/` | Agent 工具注册表（`tools_registry.py`）、原生财务查询（`native_financial.py`：SQL 生成→MySQL 执行→分析→ECharts）、SQL 校验守卫（`sql_guard.py`）；`src/tools/typo_normalizer.py`（错别字归一化）；`src/tools/data_scripts/` 存放数据处理脚本（pdf处理+校验入库/重抽取/batch_test/list_files） |
-| `src/utils/` | 通用工具：表格聚合、摘要生成、引用构建（`helpers.py`） |
+| `src/tools/` | Agent 工具注册表（`tools_registry.py`）、原生财务查询（`native_financial.py`：SQL 生成→MySQL 执行→分析→ECharts）、原生查询校验（`sql_validator.py`），独立守卫（`sql_guard.py`，仅兼容回归）；`src/tools/typo_normalizer.py`（错别字归一化）；`src/tools/data_scripts/` 存放数据处理脚本（pdf处理+校验入库/重抽取/batch_test） |
+| `src/utils/` | 通用工具：输出契约、查询缓存、示例检索；表格聚合与摘要由 `RAGPipeline` 实现 |
 
 ### 补充登记（2026-09-10 核对：模块速览遗漏项）
 
@@ -37,7 +44,7 @@ RAG 金融研报智能问数系统：基于检索增强生成（RAG）的上市�
 | `eval/consistency.py` | 同题多次生成一致率（结构指纹 / 数值 IoU / 引用 Jaccard） |
 | `eval/retrieval_metrics.py` | 检索质量指标 Hit Rate@K / Precision@K / MRR（B-24A） |
 | `eval/challenge.py` | 对抗挑战集 v2（18 条 / 5 类，`python -m eval challenge --run` / `--rejudge`） |
-| `src/prompts/registry.json` | Prompt 版本注册表（唯一事实源；防漂移单测 `tests/test_prompt_registry.py`） |
+| `src/prompts/registry.json` | Prompt 版本注册表（唯一事实源；防漂移单测 `tests/prompts/test_prompt_registry.py`） |
 | `src/prompts/fallback.py` | 兜底话术模板（refuse / suggest / human 三层，B-18） |
 | `src/prompts/examples/` | few-shot 示例库（B-15 示例库 + B-16 三态开关：none/static/dynamic） |
 | `src/agents/langgraph_planner.py` | LangGraph StateGraph 单 Agent 编排（对照实验） |
@@ -45,19 +52,19 @@ RAG 金融研报智能问数系统：基于检索增强生成（RAG）的上市�
 | `src/tools/typo_normalizer.py` | 错别字归一化（对抗挑战集 B-28 修复） |
 | `src/utils/output_contracts.py` | 输出契约校验（B-17，四类校验 + 事件落盘） |
 | `src/utils/query_cache.py` | SQLite 查询缓存（并行/缓存路线 1，2026-08-30） |
-| `.github/workflows/ci-layered.yml` | 分层 CI（L1 必过 / L2 默认关 / L3 nightly 占位，B-21A） |
-| `tests/test_api_contracts.py` | API 契约 + SSE 事件序列测试（B-19） |
+| `.github/workflows/ci.yml` | 前端 ESLint、Node 测试与构建；后端 Ruff、全量离线测试和指定模块的覆盖率门禁；设置 `ENABLE_LAYER2=true` 可加跑参考 SQL 子集 |
+| `tests/serving/test_api_contracts.py` | API 契约 + SSE 事件序列测试（B-19） |
 | `AGENT_PLANNER_BACKEND` / `AGENT_LANGGRAPH_MULTI_AGENT` | 决定运行链路的两个 env 开关（代码默认 handwritten；当前 `.env` 为 langgraph + multi-agent=true） |
 
-## 目录结构（2026-08 整理后）
+## 目录结构
 
 - 源码包：`src/app/ src/core/ eval/ src/config/ src/data/ src/embeddings/ src/vectorstore/ src/chains/ src/llm/ src/agents/ src/memory/ src/filters/ src/pipelines/ scripts/ src/tools/ src/utils/`
 - 运行核心：`cli.py`（CLI 启动器，委托 `scripts.interactive`）、`src/app/`（FastAPI 包，`uvicorn app.api:app` 启动）
-- `notebooks/`：数据分析 Notebook（pdf解析 等）
+- `tests/`：按模块组织的离线测试，快速自检和定向运行见 `tests/README.md`
 - `database/`：SQL 建表脚本、数据 CSV
-- `docs/`：项目文档与资料（论文/、问题记录/、评估报告/、ai-context/ 四份 AI 上下文文档：SPEC / CONTEXT / TECH_NOTES / AI_CONTEXT）
+- `docs/`：项目文档、模块实现、评测结论和实验依据；以 `docs/README.md` 为目录，早期 PDF 解析示例在 `docs/examples/`
 - `archive/`：历史归档（旧版程序、临时脚本、备份文件）——**不要向其中添加新代码**
-- 运行时数据（不入 git）：`<数据目录>/ qdrant_storage/ result/ 汇总结果/ <结果数据>/ <数据根目录>/`
+- 本地数据和缓存（不入 git）：`data_corpus/ qdrant_storage/ redis_data/ result/ 训练结果数据/ 测试数据/ .cache/`
 
 ## 编码规范
 
@@ -78,7 +85,7 @@ RAG 金融研报智能问数系统：基于检索增强生成（RAG）的上市�
 
 - **改 `src/pipelines/` 需同步检查 `scripts/interactive.py` 与 `src/app/api.py`**：它们直接调用 `RAGPipeline` 的方法与属性（`query`、`agent_query`、`build_index`、`agent_mode_enabled` 等），改名/删参会导致入口崩溃。
 - **改 `src/config/rag_config.py` 的 `get_chat_model()`**：`qwen3.5-plus` 是推理模型，必须保留 `extra_body={"enable_thinking": False}`，否则思考过程会耗尽 `max_tokens` 导致空回答。
-- **分块口径已统一为 overlap=100**（2026-08-24 对比实验确认最优：`docs/评估报告/overlap对比实验.md`）：`src/data/splitter.py` 默认与 `src/config/rag_config.py` 的 `CHUNK_OVERLAP` 一致（100），pipeline 显式传 config 值。改分块参数必须同步两处默认值并重建索引，否则新旧语料混用。**分块最小长度 `CHUNK_MIN_CHARS` 默认 200**（2026-10-16，L5-A）：过短的相邻文本块会被 `splitter.merge_short_chunks` 合并，避免「状」这类单字碎片入库；`splitter.py` 与 `rag_config.py` 两处默认值同样必须同步、并重建索引；表格行（`is_table_row=True`）不参与合并（父表回拉依赖一行一块）。
+- **分块口径已统一为 overlap=100**：`src/data/splitter.py` 默认与 `src/config/rag_config.py` 的 `CHUNK_OVERLAP` 一致（100），pipeline 显式传 config 值。改分块参数必须同步两处默认值并重建索引，否则新旧语料混用。**分块最小长度 `CHUNK_MIN_CHARS` 默认 200**（2026-10-16，L5-A）：过短的相邻文本块会被 `splitter.merge_short_chunks` 合并，避免「状」这类单字碎片入库；`splitter.py` 与 `rag_config.py` 两处默认值同样必须同步、并重建索引；表格行（`is_table_row=True`）不参与合并（父表回拉依赖一行一块）。
 - **改 Embedding 调用**：DashScope v2 的 HTTP API payload 必须是 `{"input": {"texts": [...]}}`（`input` 是对象不是数组），参数用 `text_type`；不要改回 `dashscope.TextEmbedding.call`（SDK 版本不兼容）。
 - **改 `src/chains/rag_chain.py`**：retriever 必须只接收 question 字符串（通过 `RunnablePassthrough.assign` 提取），不能把整个输入 dict 传给 retriever，否则 `embed_query` 会收到 dict 报错。
 - **改 `src/pipelines/rag_pipeline.py` 的 `get_vectorstore()`**：必须走 `get_vector_store_direct`（带 `validate_collection_config=False`），不能改回 `from_existing_collection`（会触发 `embed_documents(["dummy_text"])` 维度验证报错）。
@@ -130,11 +137,12 @@ git commit -am "中文简述改动"   # 提交前先确认无 .env/大文件
 - 并行：`AgentPlanner.execute`（同一轮多 tool_call）与 `LangGraphMultiAgentPlanner._run_subtasks`（financial/research 子任务）默认并行，`AGENT_PARALLEL_TOOLS=false` 可关。
 - 缓存接入点：`src/agents/planner.py::call_financial_chatflow`（原生财务查询，key 含 `FINANCIAL_PROMPT_VERSION`）；`src/app/api.py` 的 `/chat` 与 `/chat/stream`（按 mode+user_id+question）。
 - 证据链口径：做「修复后真实重跑」类回归必须设 `QUERY_CACHE_ENABLED=false` 或清空缓存库（`python -c "from utils.query_cache import SQLiteQueryCache; SQLiteQueryCache('database/query_cache.db').clear()"`）；修改 SQL/分析/图表提示词后 bump `FINANCIAL_PROMPT_VERSION` 或 `QUERY_CACHE_VERSION`（env），避免命中过期结果。
-- 配置：`QUERY_CACHE_ENABLED` / `QUERY_CACHE_DB`（默认 `database/query_cache.db`，已 gitignore）/ `QUERY_CACHE_TTL`（默认 86400s）/ `QUERY_CACHE_VERSION`。详见 `docs/评估报告/性能优化_并行缓存.md`。
+- 配置：`QUERY_CACHE_ENABLED` / `QUERY_CACHE_DB`（默认 `database/query_cache.db`，已 gitignore）/ `QUERY_CACHE_TTL`（默认 86400s）/ `QUERY_CACHE_VERSION`。测量条件见 `docs/modules/05-serving.md`。
 
 ## 数据依赖
 
 - Qdrant 需在 `localhost:6333` 运行（`docker compose up -d qdrant`），集合名 `research_reports_v3_full`。
+- `scripts.local_app` 读取 `src/config/local_profiles.json` 的公开参数；来源清单路径和 SHA-256 由已忽略的 `src/config/local_profiles.local.json` 成对提供，文件不存在时读取环境配置。
 - 环境变量在 `.env`：`DASHSCOPE_API_KEY`（必填）、`MYSQL_*`（财务查询，Agent 用）。
 - Agent 财务查询走原生 SQL 链路（MySQL + LLM 三层防线），不依赖 Dify；MySQL 不可用时返回友好错误 JSON。
 - 混合检索（#8 实验）：`hybrid on` 首次使用会滚动 Qdrant 全量点构建 BM25 索引，缓存于 `database/bm25_index.*.pkl`（按 集合名+点数 自动重建，已 gitignore）；纯 Python 实现，无外部依赖。

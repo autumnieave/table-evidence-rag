@@ -151,7 +151,10 @@ class EmbeddingClient:
                         time.sleep(2 ** attempt)  # 指数退避
 
             except Exception as e:
-                logger.error(f"Embedding API调用异常 (尝试 {attempt+1}/{self.config.MAX_RETRIES}): {str(e)}")
+                logger.error(
+                    "Embedding API 调用异常（尝试 %d/%d，error_type=%s）",
+                    attempt + 1, self.config.MAX_RETRIES, type(e).__name__,
+                )
                 if attempt < self.config.MAX_RETRIES - 1:
                     time.sleep(2 ** attempt)
                 else:

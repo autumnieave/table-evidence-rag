@@ -367,7 +367,7 @@ class CitationValidator:
                 with open(located, "r", encoding="utf-8", errors="ignore") as fh:
                     content = fh.read()
             except OSError as exc:
-                logger.warning("读取目标文件失败: %s（%s）", located, exc)
+                logger.warning("读取目标文件失败（error_type=%s）", type(exc).__name__)
             haystack = self._normalize_for_match(content)
             for number in numbers:
                 hit, unit_only = self.number_in_text(number, haystack, accept_unit_variants)

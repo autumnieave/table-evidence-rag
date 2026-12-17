@@ -135,7 +135,7 @@ def _classify_exception(exc: Exception) -> MCPToolError:
         return exc
     if _is_network_failure(exc):
         return MCPToolError("NetworkTimeout", "upstream unavailable", True)
-    logger.warning("MCP tool internal error: %s", exc, exc_info=True)
+    logger.error("MCP tool internal error: error_type=%s", type(exc).__name__)
     return MCPToolError("InternalError", "internal server error", False)
 
 
@@ -153,12 +153,12 @@ def _assert_returned_sql_safe(sql: str) -> None:
     """
     contract = validate_sql_output(sql)
     if not contract.ok:
-        logger.warning("MCP 拒绝底层返回的非法 SQL: %s", contract.errors[:3])
+        logger.warning("MCP 拒绝底层返回的非法 SQL（error_count=%d）", len(contract.errors))
         raise _security_error()
     try:
         enforce_select_limit(sql)
     except ValueError as exc:
-        logger.warning("MCP 拒绝底层返回的非 SELECT SQL: %s", str(exc)[:200])
+        logger.warning("MCP 拒绝底层返回的非 SELECT SQL（error_type=%s）", type(exc).__name__)
         raise _security_error() from exc
 
 

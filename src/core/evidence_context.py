@@ -7,7 +7,34 @@
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, Mapping, Optional, Sequence
+
+
+def strip_generated_descriptions(content: str) -> str:
+    """去除旧入库流程以固定标记注入的自动图表说明段，保留报告原文与表行。"""
+    pattern = r"(?m)^[ \t]*\*\*(?:图表|表格)说明[：:]\*\*[^\n]*(?:\n(?![ \t]*\n|[ \t]*#)[^\n]*)*"
+    cleaned, count = re.subn(pattern, "", str(content or ""))
+    return cleaned.strip() if count else str(content or "")
+
+
+def prepare_evidence_hits(hits: Sequence[Dict[str, Any]]) -> list[Dict[str, Any]]:
+    """复制并清除候选中有明确标记的自动说明；仅含说明的候选不作为原文证据。"""
+    prepared = []
+    for hit in hits:
+        payload = hit.get("payload") or {}
+        content = str(payload.get("content") or "")
+        cleaned = strip_generated_descriptions(content)
+        if not cleaned.strip():
+            continue
+        if cleaned != content:
+            prepared.append({
+                **hit, "payload": {**payload, "content": cleaned, "summary": "",
+                                   "generated_description_removed": True},
+            })
+        else:
+            prepared.append(hit)
+    return prepared
 
 
 def build_evidence_context(content: str, payload: Optional[Mapping[str, Any]] = None) -> str:
@@ -27,6 +54,7 @@ def build_evidence_context(content: str, payload: Optional[Mapping[str, Any]] = 
     code = str(payload.get("stock_code") or payload.get("stockCode") or "").strip()
     period = str(payload.get("report_period") or payload.get("period") or "").strip()
     table_id = str(payload.get("table_id") or "").strip()
+    source = str(payload.get("paper_path") or payload.get("source") or "").strip()
     if name:
         meta.append("公司：" + name)
     if code:
@@ -35,6 +63,9 @@ def build_evidence_context(content: str, payload: Optional[Mapping[str, Any]] = 
         meta.append("报告期：" + period)
     if table_id:
         meta.append("表：" + table_id)
+    if source:
+        titles = [part.strip().replace("\\", "/").rsplit("/", 1)[-1] for part in source.split(";")]
+        meta.append("报告：" + "；".join(titles))
     if not meta:
         return text
     return "【" + "｜".join(meta) + "】\n" + text

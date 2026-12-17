@@ -24,10 +24,26 @@ import random
 import re
 import threading
 import time
+from contextvars import copy_context
 from typing import Any, Dict, List, Optional, Tuple
 
+from tools.financial_quarter import (
+    build_quarter_plan,
+    evaluate_quarter_rows,
+    quarter_scope,
+    quarter_source_sql,
+    render_quarter_result,
+    render_quarter_chart,
+)
+from tools.research_scope import ReportScope, bind_report_scope_plan, render_report_scope
+from tools.financial_facts import (
+    annual_comparison_sql, cumulative_profit_plan, money_source_sql, prepare_annual_comparison,
+    render_annual_comparison, render_money_facts,
+)
+from tools.financial_sources import load_financial_sources
 from prompts.financial import (
     ANALYSIS_SYSTEM_PROMPT,
+    ANALYSIS_UNIT_HINT,
     CHART_GEN_SYSTEM_PROMPT,
     FINANCIAL_PROMPT_VERSION,
     METRIC_STANDARDIZATION_SYSTEM_PROMPT,
@@ -172,6 +188,14 @@ def unmarked_out_of_scope_terms(question: str, metric_plan: Optional[Dict[str, A
     return hits[:5]
 
 
+def _financial_failure_reply(content: str, stage: str) -> str:
+    """返回财务失败标记与安全文案，供汇总保留；不携带异常或SQL技术明细。"""
+    return json.dumps({
+        "content": content, "image": [], "sql": "", "chart_json": None,
+        "execution_error": {"version": "financial_execution_error_v1", "stage": stage},
+    }, ensure_ascii=False)
+
+
 def _sql_failure_reply(errors: List[str]) -> Tuple[str, str]:
     """SQL 生成失败 → 用户可见话术（技术明细只进日志/事件通道，B-31）。
 
@@ -185,6 +209,8 @@ def _sql_failure_reply(errors: List[str]) -> Tuple[str, str]:
         (content, template_id)
     """
     joined = "；".join(errors or [])
+    if "单季期间/指标计算契约未支持" in joined:
+        return build_refuse_system_unavailable("当前期间或计算要求尚不支持受控取数，请明确指标或拆分计算；未执行SQL")
     if any(m in joined for m in _FIELD_ERROR_MARKERS):
         return build_refuse_metric_out_of_scope(None)
     if "全角标点" in joined or "契约" in joined or "格式" in joined:
@@ -505,7 +531,7 @@ def _load_schema_conn(config: Any) -> Tuple[Optional[Dict], Any]:
 
         return _load_schema(config)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("原生财务查询：schema 加载失败: %s", exc)
+        logger.warning("原生财务查询：schema 加载失败（error_type=%s）", type(exc).__name__)
         return None, None
 
 
@@ -718,19 +744,32 @@ def _standardize_metrics(rag: Any, question: str) -> Optional[Dict[str, Any]]:
         plan = _normalize_metric_plan(_parse_metric_json_text(resp.choices[0].message.content or ""))
         if plan is None:
             _contract_stats().record("metric_plan", False, ["标准化输出 JSON 非法/规整失败（B-17）"])
-            logger.warning("原生财务查询：指标标准化 JSON 非法，回退自选路径: %s", str(question)[:80])
+            logger.warning(
+                "原生财务查询：指标标准化 JSON 非法，回退自选路径（question_chars=%d）",
+                len(question or ""),
+            )
             return None
         _contract_stats().record("metric_plan", True, [])
-        logger.info("原生财务查询：指标标准化成功: %s", json.dumps(plan, ensure_ascii=False)[:600])
+        logger.info(
+            "原生财务查询：指标标准化成功（field_count=%d）",
+            len(plan.get("standard_fields") or [])
+            if isinstance(plan.get("standard_fields"), list) else 0,
+        )
         return plan
     except Exception as exc:  # noqa: BLE001
-        _contract_stats().record("metric_plan", False, [f"标准化调用异常: {str(exc)[:120]}（B-17）"])
-        logger.warning("原生财务查询：指标标准化调用失败，回退自选路径: %s", exc)
+        _contract_stats().record(
+            "metric_plan", False, [f"标准化调用异常: {type(exc).__name__}（B-17）"]
+        )
+        logger.warning(
+            "原生财务查询：指标标准化调用失败，回退自选路径（error_type=%s）",
+            type(exc).__name__,
+        )
         return None
 
 
 def _generate_sql(
-    rag: Any, question: str, schema: Dict, conn: Any, retries: int, metric_plan: Optional[Dict[str, Any]] = None
+    rag: Any, question: str, schema: Dict, conn: Any, retries: int, metric_plan: Optional[Dict[str, Any]] = None,
+    research_scope: Optional[ReportScope] = None,
 ) -> Tuple[str, List[str]]:
     """LLM 生成 SQL + 三层防线校验；失败带错误重试。返回 (sql, 错误列表)。
 
@@ -739,11 +778,41 @@ def _generate_sql(
     """
     if metric_plan is None:
         metric_plan = _standardize_metrics(rag, question)
+    metric_plan = prepare_annual_comparison(question, metric_plan)
+    if research_scope is not None:
+        try:
+            metric_plan = bind_report_scope_plan(metric_plan or {}, research_scope)
+        except ValueError as exc:
+            return "", [str(exc)]
     scope_metrics = unsupported_metrics_of(metric_plan)
     if scope_metrics:
         # B-31：库内无对应字段 → 不再自由生成 SQL（避免生成非法 SQL 后回落技术性报错）
         _gen_stats().record(attempts=0, first_ok=False, mode="none", injected=0, ok=False, reason="out_of_scope")
         return "", ["库外指标（库内无对应字段）: " + "、".join(scope_metrics)]
+    quarter_plan = build_quarter_plan(question, metric_plan)
+    if research_scope is not None and quarter_plan is None:
+        return "", ["研报候选查询仅支持受控单季计划，禁止回退全库或自由SQL"]
+    if quarter_scope(question) and quarter_plan is None:
+        _gen_stats().record(
+            attempts=0, first_ok=False, mode="none", injected=0, ok=False,
+            reason="unsupported_quarter_calculation",
+        )
+        return "", ["单季期间/指标计算契约未支持，不能回退累计值；请明确指标、期间或拆分计算要求"]
+    from memory.evidence_runtime import active_observer
+
+    observer = active_observer()
+    controlled_sql = None
+    if observer is not None and research_scope is None and quarter_plan is None:
+        try:
+            controlled_sql = observer.financial_source_sql(
+                question, load_financial_sources(getattr(rag, "config", None)),
+            )
+        except ValueError as exc:
+            return "", [str(exc)]
+    source_sql = controlled_sql or (
+        quarter_source_sql(quarter_plan) if quarter_plan
+        else annual_comparison_sql(metric_plan) or money_source_sql(question, metric_plan)
+    )
     plan_text = _metric_plan_to_text(metric_plan)
     fs_mode = _resolve_few_shot_mode(rag)
     sql_gen_system = SQL_GEN_SYSTEM_PROMPT
@@ -768,17 +837,20 @@ def _generate_sql(
         if errors:
             user_content += "\n\n上一次生成的 SQL 校验失败，错误如下，请修正后重新生成：\n" + "\n".join(errors[-3:])
         try:
-            resp = rag.llm_generator.client.chat.completions.create(
-                model=rag.config.LLM_MODEL,
-                messages=[
-                    {"role": "system", "content": sql_gen_system},
-                    {"role": "user", "content": user_content},
-                ],
-                temperature=0.1,
-                max_tokens=800,
-                extra_body={"enable_thinking": getattr(rag.config, "AGENT_ENABLE_THINKING", False)},
-            )
-            sql = (resp.choices[0].message.content or "").strip()
+            if source_sql:
+                sql = source_sql
+            else:
+                resp = rag.llm_generator.client.chat.completions.create(
+                    model=rag.config.LLM_MODEL,
+                    messages=[
+                        {"role": "system", "content": sql_gen_system},
+                        {"role": "user", "content": user_content},
+                    ],
+                    temperature=0.1,
+                    max_tokens=800,
+                    extra_body={"enable_thinking": getattr(rag.config, "AGENT_ENABLE_THINKING", False)},
+                )
+                sql = (resp.choices[0].message.content or "").strip()
             sql = sql.strip("`")
             if sql.lower().startswith("sql"):
                 sql = sql[3:].lstrip()
@@ -791,6 +863,7 @@ def _generate_sql(
         if not sql_res.ok:
             errors.append("格式契约拒绝: " + "；".join(sql_res.errors[:3]))
             _contract_stats().record("sql_output", False, sql_res.errors)
+            _dump_rows_if_enabled(question, sql, [{"attempt": attempt + 1, "errors": sql_res.errors}], stage="sql_rejected")
             continue
         _contract_stats().record("sql_output", True, [])
         # 执行层硬上限：无论模型是否写 LIMIT，单条 SELECT 最多返回 100 行。
@@ -808,13 +881,21 @@ def _generate_sql(
             ok, serrs = validate_sql(sql, schema)
             if ok:
                 # B-30：指标-问题一致性（纯规则、零 LLM 成本，先于 MySQL 编译执行）
-                cons_err = metric_field_consistency_error(sql, metric_plan)
+                consistency_plan = metric_plan
+                if quarter_plan:
+                    consistency_plan = {
+                        **metric_plan,
+                        "standard_fields": list(dict.fromkeys(
+                            metric_plan["standard_fields"] + quarter_plan["source_fields"]
+                        )),
+                    }
+                cons_err = metric_field_consistency_error(sql, consistency_plan)
                 _contract_stats().record(
                     "metric_consistency", not cons_err, [cons_err] if cons_err else []
                 )
                 if cons_err:
                     # 审计信号：只记录（B-30 全量回归实测硬拦截会把合法补用字段的题误伤）
-                    logger.warning("原生财务查询：指标计划与 SQL 的字段差异（审计）: %s", cons_err)
+                    logger.warning("原生财务查询：指标计划与 SQL 的字段差异（审计失败）")
             cerr = ""
             if ok and conn is not None:
                 cerr = compile_check(conn, sql)
@@ -870,14 +951,16 @@ def _chat_create_with_retry(client: Any, *, attempts: int = 3, base_sleep: float
                 break
             sleep_s = base_sleep * (2 ** (attempt - 1)) + random.uniform(0.0, 0.5)
             logger.warning(
-                "辅助 LLM 调用失败（%s，第 %d/%d 次），%.1fs 后重试: %s",
-                type(exc).__name__, attempt, attempts, sleep_s, str(exc)[:120],
+                "辅助 LLM 调用失败（第 %d/%d 次，%.1fs 后重试，error_type=%s）",
+                attempt, attempts, sleep_s, type(exc).__name__,
             )
             time.sleep(sleep_s)
     raise last_exc  # type: ignore[misc]
 
 
-def _dump_rows_if_enabled(question: str, sql: str, rows: List[Dict[str, Any]]) -> None:
+def _dump_rows_if_enabled(
+    question: str, sql: str, rows: List[Dict[str, Any]], stage: str = "query_result"
+) -> None:
     """按 env `NATIVE_FINANCIAL_DUMP_ROWS` 落盘查询结果行（E，2026-10-15）。
 
     默认关闭（未设 env 时零开销）；开启时按 JSONL 追加写，供 B-37「分析层计数 vs SQL 行数」对账。
@@ -886,16 +969,17 @@ def _dump_rows_if_enabled(question: str, sql: str, rows: List[Dict[str, Any]]) -
         question: 原始问题
         sql: 实际执行的 SQL
         rows: 查询结果行
+        stage: 原始累计输入或派生匹配结果，避免把两阶段记录当作两次查询。
     """
     path = os.getenv("NATIVE_FINANCIAL_DUMP_ROWS", "").strip()
     if not path:
         return
     try:
-        rec = {"问题": question, "SQL": sql, "行数": len(rows or []), "rows": list(rows or [])}
+        rec = {"问题": question, "SQL": sql, "行数": len(rows or []), "rows": list(rows or []), "stage": stage}
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
     except Exception as exc:  # noqa: BLE001
-        logger.warning("结果行落盘失败（不影响查询）: %s", exc)
+            logger.warning("结果行落盘失败（不影响查询，error_type=%s）", type(exc).__name__)
 
 
 def _generate_analysis(rag: Any, question: str, rows: List[Dict[str, Any]]) -> str:
@@ -912,9 +996,7 @@ def _generate_analysis(rag: Any, question: str, rows: List[Dict[str, Any]]) -> s
             f"结果行数：{_company_rows(rows)} 家公司行"
             "（B-37 硬约束：计数类结论——“共 X 家/合计 X 项”、分组“各 X 家”——必须与该行数完全一致，"
             "分组计数之和必须等于它；聚合行不计入公司计数）\n"
-            "注意：查询结果为数据库原始值（如 net_profit 单位为元、net_profit_10k_yuan 为万元、"
-            "total_operating_revenue 为万元）。请按数值量级换算为合适的单位（万元/亿元）后再表述，"
-            "全文单位必须统一，严禁直接复读原始大数字而忽略单位。"
+            + ANALYSIS_UNIT_HINT
             + (f"\n{extra}" if extra else "")
         )
 
@@ -934,7 +1016,7 @@ def _generate_analysis(rag: Any, question: str, rows: List[Dict[str, Any]]) -> s
             )
             return (resp.choices[0].message.content or "").strip()
         except Exception as exc:  # noqa: BLE001
-            logger.warning("原生财务查询：分析生成失败: %s", exc)
+            logger.warning("原生财务查询：分析生成失败（error_type=%s）", type(exc).__name__)
             return "查询完成，但分析文本生成失败。"
 
     last_error = ""
@@ -955,7 +1037,7 @@ def _generate_analysis(rag: Any, question: str, rows: List[Dict[str, Any]]) -> s
         if not issue:
             return analysis
         last_error = issue
-        logger.warning("原生财务查询：分析自洽性核验未通过，重试一次: %s", issue)
+        logger.warning("原生财务查询：分析自洽性核验未通过，重试一次")
     return analysis
 
 
@@ -1029,7 +1111,7 @@ def _parse_chart_json_text(text: str) -> Optional[Dict[str, Any]]:
 
 
 def _dump_chart_failure(question: str, text: str, finish_reason: Optional[str]) -> None:
-    """把图表 JSON 解析失败的原文追加到运行时文件（供 B-11 归集；失败静默）。"""
+    """只记录图表解析失败的诊断元数据，不持久化问题或模型原文。"""
     try:
         from pathlib import Path
 
@@ -1037,10 +1119,9 @@ def _dump_chart_failure(question: str, text: str, finish_reason: Optional[str]) 
         target.parent.mkdir(parents=True, exist_ok=True)
         record = {
             "ts": time.time(),
-            "question": str(question)[:200],
-            "len": len(text or ""),
+            "question_chars": len(question or ""),
+            "response_chars": len(text or ""),
             "finish_reason": finish_reason,
-            "text": text or "",
         }
         with target.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -1097,16 +1178,14 @@ def _generate_chart(rag: Any, question: str, rows: List[Dict[str, Any]]) -> Opti
         text = (resp.choices[0].message.content or "").strip()
         finish_reason = getattr(resp.choices[0], "finish_reason", None)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("原生财务查询：图表生成失败: %s", exc)
+        logger.warning("原生财务查询：图表生成失败（error_type=%s）", type(exc).__name__)
         return None
     obj = _parse_chart_json_text(text)
     if obj is None:
-        snippet = (text or "").replace("\r", " ").replace("\n", " ")[:160]
-        tail = (text or "").replace("\r", " ").replace("\n", " ")[-100:]
         _dump_chart_failure(question, text, finish_reason)
         logger.warning(
-            "原生财务查询：图表 JSON 解析失败，跳过图表（len=%d finish=%s 首片段: %s ... 尾片段: %s）",
-            len(text or ""), finish_reason, snippet, tail,
+            "原生财务查询：图表 JSON 解析失败，跳过图表（response_chars=%d finish=%s）",
+            len(text or ""), finish_reason,
         )
         return None
     if not isinstance(obj, dict) or obj.get("need_chart") is False:
@@ -1115,25 +1194,50 @@ def _generate_chart(rag: Any, question: str, rows: List[Dict[str, Any]]) -> Opti
     return _sanitize_chart(option)
 
 
-def native_financial_query(rag: Any, user_query: str, user_id: str = "default") -> str:
+def native_financial_query(
+    rag: Any, user_query: str, user_id: str = "default", research_scope: Optional[ReportScope] = None,
+) -> str:
     """原生财务查询入口（与 call_financial_chatflow 同接口，返回 JSON 字符串）。
 
     Args:
         rag: RAGPipeline 实例（llm_generator.client / config / query_cache）
         user_query: 用户自然语言财务问题
         user_id: 会话用户标识
+        research_scope: 当前检索证据核验得到的代码集合；不读取或写入旧精确缓存
 
     Returns:
         JSON 字符串：{"content": ..., "image": [], "sql": ..., "chart_json": {...}|null}
     """
     config = getattr(rag, "config", None)
+    source_manifest = load_financial_sources(config)
     cache = getattr(rag, "query_cache", None)
+    from memory.evidence_runtime import active_observer
+
+    if active_observer() is not None or ("合并" in user_query and "净利润" in user_query):
+        cache = None
+    if (
+        getattr(config, "FINANCIAL_SOURCE_MANIFEST_PATH", "")
+        or getattr(config, "FINANCIAL_SOURCE_MANIFEST_SHA256", "")
+    ) and source_manifest is None:
+        cache = None
+    if research_scope is not None:
+        cache = None
+        try:
+            bind_report_scope_plan({}, research_scope)
+        except ValueError:
+            return json.dumps({
+                "content": "未取得可核验研报候选，未执行SQL；不能据此断言没有相关风险。",
+                "image": [], "sql": "", "chart_json": None,
+            }, ensure_ascii=False)
     cache_key = None
     if cache is not None:
         try:
             from utils.query_cache import make_cache_key
 
-            cache_key = make_cache_key("fin-native", user_id, user_query, FINANCIAL_PROMPT_VERSION)
+            cache_key = make_cache_key(
+                "fin-native", user_id, user_query, FINANCIAL_PROMPT_VERSION,
+                str(getattr(config, "FINANCIAL_SOURCE_MANIFEST_SHA256", "")),
+            )
             hit = cache.get(cache_key)
             if hit is not None:
                 try:
@@ -1148,11 +1252,12 @@ def native_financial_query(rag: Any, user_query: str, user_id: str = "default") 
                         "image": [],
                         "sql": hit.get("sql", ""),
                         "chart_json": hit.get("chart_json") or None,
+                        **({"calculation_contract": hit["calculation_contract"]} if hit.get("calculation_contract") else {}),
                     },
                     ensure_ascii=False,
                 )
         except Exception as exc:  # noqa: BLE001
-            logger.warning("原生财务查询缓存读取失败（按未命中处理）: %s", exc)
+            logger.warning("原生财务查询缓存读取失败（按未命中处理，error_type=%s）", type(exc).__name__)
             cache_key = None
     try:
         retries = int(getattr(config, "AGENT_NATIVE_RETRY", 2)) if config else 2
@@ -1164,15 +1269,12 @@ def native_financial_query(rag: Any, user_query: str, user_id: str = "default") 
         except ValueError as exc:
             content, _tid = build_refuse_system_unavailable(f"MySQL 只读账号配置错误：{exc}")
             _log_fallback(_tid, detail="mysql_readonly_user_invalid")
-            return json.dumps(
-                {"content": content, "image": [], "sql": "", "chart_json": None},
-                ensure_ascii=False,
-            )
+            return _financial_failure_reply(content, "readonly_configuration")
         schema, conn = _load_schema_conn(config)
         if conn is None or schema is None:
             content, _tid = build_refuse_system_unavailable("MySQL schema/连接加载失败")
             _log_fallback(_tid, detail="mysql_schema_load_failed")
-            return json.dumps({"content": content, "image": []}, ensure_ascii=False)
+            return _financial_failure_reply(content, "schema_connection")
         # 每个查询使用独立短连接：并行子 Agent/多 tool_call 共享同一 pymysql 连接会触发
         # "Packet sequence number wrong" 等协议错乱（B2040 并行重跑曾复现），此处隔离执行连接。
         run_conn = None
@@ -1192,10 +1294,10 @@ def native_financial_query(rag: Any, user_query: str, user_id: str = "default") 
                 connect_timeout=5,
             )
         except Exception as exc:  # noqa: BLE001
-            logger.warning("原生财务查询：独立 MySQL 连接建立失败: %s", exc)
-            content, _tid = build_refuse_system_unavailable(f"MySQL 连接失败：{exc}")
+            logger.warning("原生财务查询：独立 MySQL 连接建立失败（error_type=%s）", type(exc).__name__)
+            content, _tid = build_refuse_system_unavailable("MySQL 连接失败")
             _log_fallback(_tid, detail="mysql_connect_failed")
-            return json.dumps({"content": content, "image": []}, ensure_ascii=False)
+            return _financial_failure_reply(content, "database_connection")
         try:
             # B-28 错别字归一化：精简映射（资产负债绿→资产负债率 等）+ 库内公司简称编辑距离纠错
             # （云白要→云南白药 等），先还原再走指标标准化/SQL 生成，避免按错字查库返回空直接拒答
@@ -1204,39 +1306,77 @@ def native_financial_query(rag: Any, user_query: str, user_id: str = "default") 
             canonical_names = load_company_abbrs(run_conn)
             query_text, typo_fixes = normalize_question_typos(user_query, canonical_names)
             if typo_fixes:
-                logger.info("B-28 错字归一化: %r -> %r（%s）", user_query, query_text, typo_fixes)
+                logger.info("B-28 错字归一化完成（fix_count=%d）", len(typo_fixes))
             # B-31：先看指标标准化是否标注「库外指标」——库内无对应字段时直接走库外口径话术，
             # 不再自由生成 SQL（原路径会生成非法 SQL 后回落技术性报错，用户看到的是格式契约细节）
-            metric_plan = _standardize_metrics(rag, query_text)
+            try:
+                profit_plan = (
+                    cumulative_profit_plan(query_text, source_manifest, canonical_names)
+                    if research_scope is None and not quarter_scope(query_text) else None
+                )
+            except ValueError as exc:
+                return _financial_failure_reply(str(exc), "profit_source")
+            metric_plan = profit_plan or _standardize_metrics(rag, query_text)
+            _dump_rows_if_enabled(query_text, "", [{"metric_plan": metric_plan}], stage="metric_plan")
+            metric_plan = prepare_annual_comparison(query_text, metric_plan)
+            if research_scope is not None and metric_plan is not None:
+                metric_plan = bind_report_scope_plan(metric_plan, research_scope)
+            if quarter_scope(query_text):
+                _dump_rows_if_enabled(query_text, "", [{"metric_plan": metric_plan}], stage="quarter_metric_plan")
+            if metric_plan is None and quarter_scope(query_text):
+                content, _tid = build_refuse_system_unavailable("未能可靠识别单季指标与筛选条件，请重试或明确指标")
+                _log_fallback(_tid, detail="single_quarter_metric_plan_unavailable")
+                return _financial_failure_reply(content, "metric_standardization")
             scope_metrics = unsupported_metrics_of(metric_plan)
             if scope_metrics:
                 content, _tid = build_refuse_metric_out_of_scope(scope_metrics)
                 _log_fallback(_tid, detail="metric_out_of_scope: " + "、".join(scope_metrics))
-                logger.info("原生财务查询：库外指标拒答（%s）: %s", "、".join(scope_metrics), str(query_text)[:80])
-                return json.dumps(
-                    {"content": content, "image": [], "sql": "", "chart_json": None}, ensure_ascii=False
-                )
+                logger.info("原生财务查询：库外指标拒答（metric_count=%d）", len(scope_metrics))
+                return _financial_failure_reply(content, "unsupported_metric")
             # B-30：模型漏标库外指标（把库外指标硬映射成近似字段）时的确定性兜底
             stray_terms = unmarked_out_of_scope_terms(query_text, metric_plan)
             if stray_terms:
                 content, _tid = build_refuse_metric_out_of_scope(stray_terms)
                 _log_fallback(_tid, detail="metric_out_of_scope_unmarked: " + "、".join(stray_terms))
-                logger.info("原生财务查询：库外指标漏标兜底拒答（%s）: %s", "、".join(stray_terms), str(query_text)[:80])
-                return json.dumps(
-                    {"content": content, "image": [], "sql": "", "chart_json": None}, ensure_ascii=False
-                )
-            sql, errors = _generate_sql(rag, query_text, schema, run_conn, retries, metric_plan=metric_plan)
+                logger.info("原生财务查询：库外指标漏标兜底拒答（metric_count=%d）", len(stray_terms))
+                return _financial_failure_reply(content, "unsupported_metric")
+            scope_kwargs = {"research_scope": research_scope} if research_scope is not None else {}
+            sql, errors = _generate_sql(
+                rag, query_text, schema, run_conn, retries, metric_plan=metric_plan, **scope_kwargs,
+            )
             if not sql:
-                detail = "；".join(errors[:4]) if errors else "未知原因"
                 content, _tid = _sql_failure_reply(errors)
-                logger.warning("原生财务查询：SQL 生成经 %d 次校验未通过：%s", retries, detail)
-                _log_fallback(_tid, detail="sql_gen_failed")
-                return json.dumps(
-                    {"content": content, "image": [], "sql": "", "chart_json": None}, ensure_ascii=False
+                if research_scope is not None:
+                    content = render_report_scope(research_scope) + "\n\n" + content + " 未执行SQL，未扩展查询其他公司。"
+                logger.warning(
+                    "原生财务查询：SQL 生成经 %d 次校验未通过（error_count=%d）",
+                    retries, len(errors),
                 )
-            rows = _merge_company_rows(_execute_sql(run_conn, sql))
-            _dump_rows_if_enabled(query_text, sql, rows)
-            if not rows:
+                _log_fallback(_tid, detail="sql_gen_failed")
+                _dump_rows_if_enabled(query_text, "", [{"errors": errors, "metric_plan": metric_plan}], stage="sql_generation_failure")
+                return _financial_failure_reply(content, "sql_generation")
+            quarter_plan = build_quarter_plan(query_text, metric_plan)
+            raw_rows = _execute_sql(run_conn, sql)
+            if research_scope is not None and any(
+                str(row.get("stock_code") or "").zfill(6) not in research_scope.codes
+                for row in raw_rows if "_sample_count" not in row
+            ):
+                raise ValueError("SQL返回了研报候选集合之外的公司，拒绝透传")
+            from memory.evidence_runtime import record_sql_rows
+
+            verified_money = None
+            if profit_plan and raw_rows:
+                try:
+                    verified_money = render_money_facts(query_text, profit_plan, raw_rows, source_manifest)
+                except ValueError as exc:
+                    return _financial_failure_reply(str(exc), "profit_verification")
+            record_sql_rows(sql, raw_rows, source_manifest)
+            quarter_result = evaluate_quarter_rows(quarter_plan, raw_rows, source_manifest) if quarter_plan else None
+            rows = quarter_result["matched"] if quarter_result is not None else _merge_company_rows(raw_rows)
+            if quarter_result is not None:
+                _dump_rows_if_enabled(query_text, sql, raw_rows, stage="quarter_sources")
+            _dump_rows_if_enabled(query_text, sql, rows, stage="quarter_matched" if quarter_result is not None else "query_result")
+            if not rows and quarter_result is None:
                 content, _tid = build_refuse_data_not_found(
                     subject=query_text, detail="（SQL 已执行成功，但未返回任何数据）"
                 )
@@ -1254,19 +1394,35 @@ def native_financial_query(rag: Any, user_query: str, user_id: str = "default") 
                     {"content": content, "image": [], "sql": sql, "chart_json": None},
                     ensure_ascii=False,
                 )
+            money_result = (
+                verified_money or render_annual_comparison(query_text, metric_plan, raw_rows)
+                or render_money_facts(query_text, metric_plan, rows, source_manifest)
+            ) if quarter_result is None else None
             # 分析/图表只依赖查询结果 rows，互不依赖：并行生成，省一次串行 LLM 延迟
             try:
                 from concurrent.futures import ThreadPoolExecutor
 
-                with ThreadPoolExecutor(max_workers=2) as _pool:
-                    analysis_f = _pool.submit(_generate_analysis, rag, query_text, rows)
-                    chart_f = _pool.submit(_generate_chart, rag, query_text, rows)
-                    analysis = analysis_f.result()
-                    chart = chart_f.result()
+                if quarter_result is not None:
+                    analysis = render_quarter_result(quarter_plan, quarter_result)
+                    chart = render_quarter_chart(quarter_plan, quarter_result)
+                elif money_result is not None:
+                    analysis, chart = money_result["content"], money_result["chart_json"]
+                else:
+                    with ThreadPoolExecutor(max_workers=2) as _pool:
+                        analysis_f = _pool.submit(copy_context().run, _generate_analysis, rag, query_text, rows)
+                        chart_f = _pool.submit(copy_context().run, _generate_chart, rag, query_text, rows)
+                        analysis = analysis_f.result()
+                        chart = chart_f.result()
             except Exception as exc:  # noqa: BLE001
-                logger.warning("分析/图表并行失败，回退串行: %s", exc)
-                analysis = _generate_analysis(rag, query_text, rows)
-                chart = _generate_chart(rag, query_text, rows)
+                logger.warning("分析/图表并行失败，回退串行（error_type=%s）", type(exc).__name__)
+                analysis = (
+                    render_quarter_result(quarter_plan, quarter_result) if quarter_result is not None
+                    else _generate_analysis(rag, query_text, rows)
+                )
+                chart = (
+                    render_quarter_chart(quarter_plan, quarter_result) if quarter_result is not None
+                    else _generate_chart(rag, query_text, rows)
+                )
             risk_type = _advice_risk_type(analysis)
             if risk_type:
                 human_note, _tid = build_human_risk_advice(risk_type=risk_type)
@@ -1279,11 +1435,61 @@ def native_financial_query(rag: Any, user_query: str, user_id: str = "default") 
             except Exception:  # noqa: BLE001
                 pass
             result = {"content": analysis, "image": [], "sql": sql, "chart_json": chart}
+            if money_result is not None:
+                result["calculation_contract"] = money_result["calculation_contract"]
+            if "主营业务收入" in query_text and money_result is None:
+                result["content"] = (
+                    "库内没有独立主营业务收入字段；以下营业总收入仅为备选，不等同于主营业务收入。\n\n"
+                    + result["content"]
+                )
+            if research_scope is not None:
+                returned_codes = {
+                    str(row.get("stock_code") or "").zfill(6)
+                    for row in raw_rows if "_sample_count" not in row
+                }
+                unavailable = sorted(set(research_scope.codes) - returned_codes)
+                result["content"] = render_report_scope(research_scope) + "\n\n" + result["content"]
+                if unavailable:
+                    result["content"] += (
+                        "\n\n以下已核验研报候选未查到当期数据库原料，不能从候选分母删除："
+                        + "、".join(unavailable)
+                    )
+                result["research_scope_contract"] = {
+                    **research_scope.contract(), "missing_database_codes": unavailable,
+                }
+            if quarter_result is not None:
+                from tools.financial_quarter import computation_status
+
+                result["calculation_contract"] = {
+                    "version": "single_quarter_v1", "years": quarter_plan["years"],
+                    "period": quarter_plan["period"], "fields": quarter_plan["fields"],
+                    "value_status": computation_status(quarter_plan, quarter_result),
+                    "unavailable_values": [
+                        {"report_year": row["report_year"], "fields": row["_missing_fields"]}
+                        for row in quarter_result["unknown"]
+                        if row.get("_missing_fields")
+                    ],
+                }
+                if quarter_result.get("profit_basis"):
+                    result["calculation_contract"].update({
+                        "profit_basis": quarter_result["profit_basis"],
+                        "business_complete": False,
+                    })
+                    if "profit_source_verified_count" in quarter_result:
+                        result["calculation_contract"].update({
+                            "profit_source_verified_count": quarter_result["profit_source_verified_count"],
+                            "profit_source_pending_count": quarter_result["profit_source_pending_count"],
+                            "cross_period_certified": False,
+                        })
+                if quarter_plan.get("industry_mean") or "主营业务收入" in query_text:
+                    result["calculation_contract"]["business_complete"] = False
             if cache is not None and cache_key is not None:
                 try:
-                    cache.set(cache_key, {"content": analysis, "sql": sql, "chart_json": chart})
+                    cache.set(cache_key, {key: result[key] for key in (
+                        "content", "sql", "chart_json", "calculation_contract",
+                    ) if key in result})
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("原生财务查询缓存写入失败（忽略）: %s", exc)
+                    logger.warning("原生财务查询缓存写入失败（忽略，error_type=%s）", type(exc).__name__)
             return json.dumps(result, ensure_ascii=False)
         finally:
             if run_conn is not None:
@@ -1292,7 +1498,7 @@ def native_financial_query(rag: Any, user_query: str, user_id: str = "default") 
                 except Exception:  # noqa: BLE001
                     pass
     except Exception as exc:  # noqa: BLE001
-        logger.exception("原生财务查询异常")
-        content, _tid = build_refuse_system_unavailable(f"查询失败：{exc}")
+        logger.error("原生财务查询异常（error_type=%s）", type(exc).__name__)
+        content, _tid = build_refuse_system_unavailable("财务查询失败，请稍后重试")
         _log_fallback(_tid, detail="unexpected_exception")
-        return json.dumps({"content": content, "image": []}, ensure_ascii=False)
+        return _financial_failure_reply(content, "execution")

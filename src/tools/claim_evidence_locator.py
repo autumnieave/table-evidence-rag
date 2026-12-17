@@ -52,9 +52,11 @@ import math
 import os
 import re
 from dataclasses import asdict, dataclass, field
+from decimal import Decimal
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from pipelines.citation_validator import CitationValidator
+from core.percentage_comparison import verify_percentage_claim
 
 # --------------------------------------------------------------- 常量（口径，勿散落）
 
@@ -110,6 +112,11 @@ _CITED_TABLE_RE = re.compile(r"表[:：]\s*([^｜】\[\]]+?\.md#t\d+)")
 IDENTIFIER_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:[A-Z]{2,8}\d{2,6}|[tT]\d{1,3})(?![A-Za-z0-9])"
 )  # 药品/项目代码（PZH2108）与引用标记（t2）：标识符，不是财务数字
+_EVIDENCE_ID_PATTERN = r"(?:R[0-9a-f]{12}-)?E\d+"
+_EVIDENCE_CITATION_RE = re.compile(
+    r"\[\s*" + _EVIDENCE_ID_PATTERN
+    + r"(?:\s*[,，、\-–—]\s*" + _EVIDENCE_ID_PATTERN + r")*\s*\]"
+)
 TRUTHY: Tuple[str, ...] = ("1", "true", "yes", "on")
 UNABLE_LOCATE_NOTE: str = "未能回文定位（LLM 非逐字摘录），claim 偏移记为 -1"
 NO_EMBED_NOTE: str = "未注入 embed，观点证据未定位"
@@ -513,7 +520,16 @@ def mask_identifier_tokens(text: str) -> str:
     Returns:
         遮罩后文本（长度不变，字符偏移可直接复用）
     """
-    return IDENTIFIER_TOKEN_RE.sub(lambda m: " " * (m.end() - m.start()), text or "")
+    masked = _EVIDENCE_CITATION_RE.sub(lambda match: " " * len(match.group()), text or "")
+    return IDENTIFIER_TOKEN_RE.sub(lambda match: " " * len(match.group()), masked)
+
+
+def _cited_evidence_ids(text: str) -> set[str]:
+    return {
+        identifier
+        for match in _EVIDENCE_CITATION_RE.finditer(text or "")
+        for identifier in re.findall(_EVIDENCE_ID_PATTERN, match.group())
+    }
 
 
 def stock_code_numbers(text: str) -> set[str]:
@@ -867,9 +883,12 @@ def _number_evidence(
     if not numbers:
         return [], 0
     cited_ids = extract_cited_table_ids(claim.text)
+    cited_evidence_ids = _cited_evidence_ids(claim.text)
     out: List[Evidence] = []
     cited_out: List[Evidence] = []
     for ref in references or []:
+        if cited_evidence_ids and ref.get("evidence_id") not in cited_evidence_ids:
+            continue
         full = ref_text(ref)
         if not full:
             continue
@@ -942,7 +961,7 @@ def _number_evidence(
                     note="；".join(notes),
                 )
             )
-        selected = _select_evidence(ref_items, max_per_ref)
+        selected = _select_numeric_evidence(ref_items, max_per_ref, numbers)
         out.extend(selected)
         if is_cited:
             cited_out.extend(selected)
@@ -1327,6 +1346,45 @@ def merge_windows(indices: Sequence[int], window: int, total: int) -> List[List[
 # --------------------------------------------------------------- 总装
 
 
+def _verified_arithmetic_evidence(
+    claim: Claim, references: Sequence[Dict[str, Any]], question: str, answer_length: int,
+) -> List[Tuple[str, Evidence]]:
+    if not claim.text.startswith("复算：") or not question:
+        return []
+    eligible = []
+    for reference in references:
+        if "answer_spans" in reference:
+            spans = reference["answer_spans"]
+            if not isinstance(spans, list) or any(
+                not isinstance(span, (list, tuple)) or len(span) != 2
+                or any(type(offset) is not int for offset in span)
+                or not 0 <= span[0] < span[1] <= answer_length
+                for span in spans
+            ) or not any(
+                start <= claim.start < claim.end <= end for start, end in spans
+            ):
+                continue
+        eligible.append(reference)
+    proof = verify_percentage_claim(claim.text, question, eligible)
+    if proof is None:
+        return []
+    by_id = {reference.get("evidence_id"): reference for reference in eligible}
+    evidence = []
+    for operand in proof["operands"]:
+        reference = by_id[operand["evidence_id"]]
+        evidence.append((operand["evidence_id"], Evidence(
+            paper_path=str(reference.get("paper_path") or ""),
+            chunk_index=reference.get("chunk_index"),
+            start=operand["start"], end=operand["end"], text=operand["text"],
+            hit_type="verified_arithmetic", score=SCORE_EXACT_MATCH, tier="高",
+            matched_numbers=[number for number in claim.numbers if abs(Decimal(number)) in {
+                abs(Decimal(operand["value"])), abs(Decimal(proof["result"])),
+            }],
+            note="操作数绑定原文；差值经Decimal减法复算，差值并非原文直接披露。",
+        )))
+    return evidence
+
+
 def locate_answer(
     answer: str,
     references: Sequence[Dict[str, Any]],
@@ -1343,6 +1401,7 @@ def locate_answer(
     extra_materials: Optional[Sequence[Dict[str, Any]]] = None,
     require_unit_context: bool = True,
     sql_number_tolerance: bool = True,
+    question: str = "",
 ) -> Dict[str, Any]:
     """总装：抽取 claim（数字规则 + 观点 LLM）并逐条定位证据。
 
@@ -1388,6 +1447,12 @@ def locate_answer(
                 max_evidence_per_ref, max_evidence_per_claim, require_unit_context,
                 sql_number_tolerance,
             )
+            calculated = _verified_arithmetic_evidence(claim, materials, question, len(answer or ""))
+            if calculated:
+                evidence = [item for _identifier, item in calculated]
+                found_total = len(evidence)
+            elif claim.text.startswith("复算："):
+                evidence, found_total = [], 0
             found = {n for e in evidence for n in e.matched_numbers}
             results.append(
                 ClaimEvidence(
@@ -1477,6 +1542,7 @@ def locate_claims_per_reference(
     top_per_ref: int = DEFAULT_PRODUCT_TOP_PER_REF,
     drop_structure_noise: bool = True,
     validator: Optional[CitationValidator] = None,
+    question: str = "",
 ) -> List[List[Dict[str, Any]]]:
     """产品层：把「答案 + 引用材料」定位成**以引用为主序**的 claim 列表（纯规则，不用 LLM）。
 
@@ -1490,7 +1556,7 @@ def locate_claims_per_reference(
 
     Args:
         answer: 答案正文
-        references: 引用列表；每项需含 ``full_text``（缺失时回退 ``text``）
+        references: 引用列表；全文缺失时回退 ``text``；可用 ``answer_spans`` 限定答案归属区间
         window: 数字 claim 命中句前后扩展的句数
         max_claims: claim 上限（超出按出现顺序截断）
         top_per_ref: 单条 claim 在单条引用里保留的证据片段上限
@@ -1510,7 +1576,7 @@ def locate_claims_per_reference(
     refs = list(references or [])
     claims = extract_number_claims(
         answer or "", validator=validator, drop_structure_noise=drop_structure_noise
-    )[:max_claims]
+    )
     if not claims:
         return [[] for _ in refs]
 
@@ -1520,7 +1586,22 @@ def locate_claims_per_reference(
         if not ref_text(ref):
             out.append(blocks)
             continue
-        for claim in claims:
+        eligible = claims
+        if "answer_spans" in ref:
+            spans = ref["answer_spans"]
+            if not isinstance(spans, list) or any(
+                not isinstance(span, (list, tuple)) or len(span) != 2
+                or any(type(offset) is not int for offset in span)
+                or not 0 <= span[0] < span[1] <= len(answer)
+                for span in spans
+            ):
+                out.append(blocks)
+                continue
+            eligible = [
+                claim for claim in claims
+                if any(start <= claim.start < claim.end <= end for start, end in spans)
+            ]
+        for claim in eligible[:max_claims]:
             evidence, _total = _number_evidence(
                 claim,
                 [ref],
@@ -1529,6 +1610,12 @@ def locate_claims_per_reference(
                 max_per_ref=top_per_ref,
                 max_total=top_per_ref,
             )
+            calculated = _verified_arithmetic_evidence(claim, refs, question, len(answer or ""))
+            own_calculated = [item for identifier, item in calculated if identifier == ref.get("evidence_id")]
+            if own_calculated:
+                evidence = own_calculated
+            elif claim.text.startswith("复算："):
+                evidence = []
             if not evidence:
                 continue
             matched = _dedup([n for item in evidence for n in item.matched_numbers])

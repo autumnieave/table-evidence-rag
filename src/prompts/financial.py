@@ -21,7 +21,14 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional, Tuple, Union
 
-FINANCIAL_PROMPT_VERSION = "2026-10-15-v11"  # B-37: 分析层计数一致性硬约束（合计类计数须等于结果行数、分组计数之和须等于总行数）+ 用户消息注入【结果行数】；B-33: 金额列单位口径；B-31: unsupported_metrics
+FINANCIAL_PROMPT_VERSION = "2026-11-29-v19"
+
+ANALYSIS_UNIT_HINT = (
+    "注意：查询结果为数据库原始值；金额列默认万元，包括 income_sheet.net_profit、"
+    "net_profit_10k_yuan、total_operating_revenue，唯一例外是 cash_flow_sheet.net_cash_flow 为元。"
+    "单位由字段定义确定，禁止按数值大小猜测。万元除以10000转换为亿元，元除以100000000转换为亿元；"
+    "保留原值与原单位便于复算，同单位分子分母直接相除。"
+)
 
 _UNIT_RULES = """### 单位口径速查（2026-09-10 按库内实测量级核定，B-33；**做比值/换算前必读**）
 - **万元（默认）**：`core_performance_indicators_sheet` 全部金额列（total_operating_revenue、net_profit_10k_yuan、net_profit_excl_non_recurring 等）；
@@ -31,8 +38,8 @@ _UNIT_RULES = """### 单位口径速查（2026-09-10 按库内实测量级核定
 - **元（唯一例外）**：`cash_flow_sheet.net_cash_flow`。该列与同表其他金额列**不同单位**，涉及它时必须显式换算（÷10000 转万元）。
 - **比率/百分比字段**：asset_liability_ratio、gross_profit_margin、net_profit_margin、roe、eps、*_yoy_growth、*_qoq_growth、*_ratio_of_net_cf 等，是百分数或单值，**不参与金额单位换算**。
 - **严禁**：在金额列之间做 ×10000 / ÷10000 的“单位对齐”换算。单位已统一（除 net_cash_flow），**同单位直接相除**即得正确比值
-  —— 例：经营现金流/净利润 = `operating_cf_net_amount / net_profit_10k_yuan`（两列均为万元，**不得**写成 `operating_cf_net_amount / (net_profit_10k_yuan * 10000)`，那会把比值缩小 10^4 倍）。
-- **历史事故（B-33，2026-09-10）**：B2053「2025Q3 经营现金流净额/净利润比值落在 0.8–1.2 的公司」因多乘了一次 10000，区间筛选命中 **0 家**（同口径实际 **14 家**）。
+  —— 例：经营现金流与库内净利润原料同为万元，直接相除即可；同单位不代表同合并范围，不能用归母字段代替合并净利润。
+- **历史事故（B-33，2026-09-10）**：累计Q3的旧查询因多乘10000而误筛空；该历史名单不作为单季或合并净利润口径参考答案。
 """
 
 _FINANCIAL_FIELD_DOC = """
@@ -91,7 +98,7 @@ _METRIC_TASK = """
 ### JSON 结构（五个键齐全，键名固定）
 {
   "standard_fields": ["asset_liability_ratio", "stock_abbr", "report_year", "report_period"],
-  "time_grain": {"mode": "single", "report_year": 2025, "report_period": "Q3"},
+  "time_grain": {"mode": "single", "report_year": 2025, "report_period": "Q3", "basis": "single_quarter"},
   "calculation": {"kind": "industry_mean"},
   "filter_terms": {"company": null, "companies": null, "scope": "all", "threshold": null},
   "unsupported_metrics": null
@@ -106,16 +113,29 @@ _METRIC_TASK = """
 """
 
 _METRIC_DETAIL_PRE = """### 1) standard_fields —— 选字段（必须用下方白名单的标准字段名，禁止自造变体/组合字段）
-- 概念→字段示例：资产负债率=asset_liability_ratio；销售毛利率=gross_profit_margin；销售净利率=net_profit_margin；净资产收益率=roe；利润总额=total_profit（万元）；净利润=net_profit（income_sheet，万元）或 net_profit_10k_yuan（core 表，万元，两者数值相同）；营业收入/主营业务收入/销售额=total_operating_revenue（core 表，万元）；研发费用=operating_expense_rnd_expenses；未分配利润=equity_unappropriated_profit；总资产=asset_total_assets；总负债=liability_total_liabilities。
+- 概念→字段示例：资产负债率=asset_liability_ratio；销售毛利率=gross_profit_margin；销售净利率=net_profit_margin；净资产收益率=roe；利润总额=total_profit（万元）；库内净利润原料=net_profit（income_sheet，万元）；营业收入/销售额=total_operating_revenue（core 表，万元）；研发费用=operating_expense_rnd_expenses；未分配利润=equity_unappropriated_profit；总资产=asset_total_assets；总负债=liability_total_liabilities。
+- 主营业务收入没有独立字段，不能声称等于营业总收入。可取 total_operating_revenue 作为明确标注的备选部分回答，Server会保留“主营未披露”的边界；不得把备选说成原指标完整答案。
+- 净利润默认要求合并口径，但历史入库规则对净利润类字段采用归母抽取，现库缺逐行合并口径证明。net_profit 与 net_profit_10k_yuan 不得互换，也不得声称库字段就是合并净利润。现金流/净利润分组可以取库字段原料做候选诊断，但不得把候选名单当作已认证合并结果。
+- “研报提示某风险的公司，再查询财务指标”包含来源筛选与查数的先后依赖。风险词是研报候选筛选条件，不是要求用SQL证明风险；standard_fields只列后续明确索要的财务指标。候选集合由Server核验后覆盖进filter_terms，不能把SQL查到数据当作风险证据。
 - 计算型指标库里没有现成字段时（如“研发费用占比”），放入**分子分母原料字段**（研发费用占比 → operating_expense_rnd_expenses + total_operating_revenue），不要编造“占比/率”字段名。
 - 需要区分公司或跨期/多期时，补标签字段 stock_abbr / stock_code / report_year / report_period；单公司单期取数题不要画蛇添足。
-- 同比/环比优先使用白名单现成 *_yoy_growth / *_qoq_growth 字段；费用类科目没有 yoy 字段时禁止编造，改查跨年原始值（配合多期 time_grain）。
+- 累计口径同比/环比可使用白名单现成 *_yoy_growth / *_qoq_growth 字段；明确单季同比必须取本年与上年同季的累计原料，分别差分后计算，不能使用累计同比字段的值。单季营业收入及同比列 total_operating_revenue、operating_revenue_yoy_growth。
+- 单季利润总额同比只列 total_profit 原料，由程序补取上年同季并计算，不编造数据库同比字段。
+- 明确单季销售毛利率时列 gross_profit_margin，可附 total_operating_revenue、operating_expense_cost_of_sales 原料；程序按各年单季收入、单季营业成本计算，不能取累计毛利率或对累计百分比做减法。营业成本不等同原材料成本。
 - 同名字段注意：net_profit（income_sheet，万元）与 net_profit_10k_yuan（core，万元）不是同一字段但**同单位**；total_operating_revenue 两表都有，做收入金额/门槛/排序时优先 core 表（万元）。
 - **单位**：库内金额列默认万元，唯一例外是 `cash_flow_sheet.net_cash_flow`（元）；计算比值/占比时同单位直接相除，严禁乘除 10000（详见下方单位口径速查）。
 
 ### 2) time_grain —— 时间颗粒（与库内数据口径一致）
-- mode="single"：明确单期 → report_year + report_period 原样给（“2025年第三季度”→2025/Q3）。
+- mode="single"：明确单期 → report_year + report_period 原样给；另外必须区分 basis。
+  “第三季度”或“单季Q3”表示 basis="single_quarter"；第三季度流量 = Q3累计 - HY累计，
+  第二季度 = HY - Q1，第四季度 = FY - Q3，第一季度直接用Q1。存量/资产负债率为季末值，不差分。
+  “前三季度/截至三季度/累计”表示 basis="cumulative"。单写Q3而未明确单季时不得自动声称单季。
+  缺前期原值时单季值为缺失，不得把缺失当0，也不得用累计值代替单季。
+- 相同季度跨年比较：mode="single"，years 列出题目年份，report_period 保留该季度，basis="single_quarter"；同比额外需要的上年原料由程序补取，不改变用户要求的输出年份。不要为“解释原因”把确定的季度改成 full_history。
 - mode="annual_fy"：年度/年报语境且年份均<2025（“2024年”“去年”→years=[2024]）。
+  单公司年度费用占收入比例并追问收入涨跌/影响时，仍保留用户当年annual_fy、kind=raw，
+  standard_fields包含相关费用及total_operating_revenue；Server会补取上年FY原料，
+  逐年计算费用占比与收入、费用的同比变化，不把共同变化视为因果证明。
 - mode="annual_fy_with_latest_q3"：跨“完整年报年 + 最新 Q3”的时间线（近 N 年/趋势且涉及 2025：years=完整年报年，latest={"report_year":2025,"report_period":"Q3"}）。
 - mode="full_history"：不限期间，取该公司全部可查期（历史成因/多年走势）。
 - mode="none"：不限时间。
@@ -124,7 +144,8 @@ _METRIC_DETAIL_PRE = """### 1) standard_fields —— 选字段（必须用下�
 - "raw"：直接取原值（可配 threshold 门槛过滤，如“收入超过200亿元的公司”）。无门槛时 threshold=null。
 - "rank"：前 N 名/排名名单（top10/前五/排名前…）。必须给 order_by（标准字段名；占比型写“分子/分母”如 operating_expense_rnd_expenses/total_operating_revenue）与 top_n；名单要附带其他指标时，把附加指标也放入 standard_fields。
 - "industry_mean"：行业/全体公司均值或“是否符合总负债/资产总额”口径校验；把待平均的比率字段放入 standard_fields（口径校验题还要 liability_total_liabilities 与 asset_total_assets 两个原料字段）。
-- "compare"：两家及以上公司互比/谁高谁低（不是取前N）。给 order_by 作为比较依据字段。
+- "compare"：公司互比或明确相同单季的跨年指标比较（不是取前N）。给 order_by 作为比较依据字段。单季查数附同比仍用 raw；原因解释由研报工具承担，不改变数值取数期间。
+- "cash_profit_groups"：明确单季经营现金流净额/净利润比值的闭区间筛选及分组比较。给 ratio_range={"lower":问题区间下界,"upper":问题区间上界,"inclusive":true}，只在问题明确给出闭区间时使用；standard_fields 至少含 operating_cf_net_amount、net_profit，可附资产负债率、应收账款、存货、总资产。filter_terms 不加数值threshold/thresholds；程序须先取全样本原料再分组，负利润、零利润、缺原料单列，不先用SQL筛掉偏离组。合并语义未认证时全部结果仅为候选。
 - "multi_period_history"：历史成因/多期归因。time_grain 用 full_history 或 annual_fy_with_latest_q3，standard_fields 放存量科目 + 损益/指标字段 + 时间标签。
 - 当 rank 名单还要“与行业均值对比/差异”时，额外给 "with_industry_mean": true。
 
@@ -132,6 +153,9 @@ _METRIC_DETAIL_PRE = """### 1) standard_fields —— 选字段（必须用下�
 - 库内公司全集即题设“中药/医药/行业公司”样本（公司简称不含“中药/医药”字样）：行业类排名/名单/均值一律 scope="all"，**不得**在 company/companies 里填行业词。
 - 点名单一公司 → company=公司简称（如 "广誉远"）；点名多家 → companies=[简称列表]；对应 scope="named"。
 - threshold：数值门槛对象 {"field": 白名单字段, "op": ">=", "value": 数值}，value 必须换算为该字段存储单位（core.total_operating_revenue 为万元：200亿元=2000000 万元）。
+- 多条件同时满足时必须用 thresholds 数组逐一列全（各项结构与 threshold 相同），threshold=null；
+  不得漏掉任一条件，必须把所有过滤字段也加入 standard_fields。“超/低于/为正”分别为 > / < / >0。
+- “现金流”未明确其他种类时默认经营活动产生的现金流量净额 operating_cf_net_amount，不是 net_cash_flow。
 
 【字段白名单】
 """
@@ -151,9 +175,9 @@ _SQL_TASK = """
 
 ### JSON 语义（只认这些键，全部以 JSON 为准）
 - standard_fields：必须 SELECT 的库内标准字段名清单（需要公司/时间标签时上游已列入）。
-- time_grain.mode：single={report_year,report_period 精确单期}；annual_fy={years 各年 FY}；annual_fy_with_latest_q3={years 年报年 + latest Q3 分支}；full_history=公司全部可查期（不加期间过滤）；none=不限时间。
+- time_grain.mode：single={report_year,report_period 精确单期,basis 单季或累计}；annual_fy={years 各年 FY}；annual_fy_with_latest_q3={years 年报年 + latest Q3 分支}；full_history=公司全部可查期（不加期间过滤）；none=不限时间。
 - calculation.kind：raw / rank / industry_mean / compare / multi_period_history；rank 还带 order_by（可为“分子/分母”表达式）与 top_n，可选 with_industry_mean=true；compare 带 order_by。
-- filter_terms：company（单公司）/ companies（名单）/ scope（all=库内全部公司即样本；named=仅名单公司）/ threshold（数值门槛）。
+- filter_terms：company（单公司）/ companies（名单）/ scope（all=库内全部公司即样本；named=仅名单公司）/ threshold（单门槛）或 thresholds（全部同时满足的门槛，禁止遗漏）。
 
 """
 
@@ -169,6 +193,9 @@ _SQL_DETAIL_PRE = """### A. 字段→表映射（每个 SELECT 字段先反查�
 - SELECT 所需字段全部同属一张表 → 单表 FROM，严禁多余 JOIN。
 - 确需跨表 → JOIN 字段必须带连续别名 t1/t2/… 前缀，ON 一律 `t1.stock_code=t2.stock_code AND t1.report_year=t2.report_year AND t1.report_period=t2.report_period` 等值连接；同名字段显式前缀消歧。
 - 严禁 JOIN 白名单外任何表（含股票信息表/公司信息表）。
+- 单季差分是跨期间连接的明确例外：公司及年份一致，当前期 LEFT JOIN 前期累计，
+  不得用 INNER JOIN 隐藏缺前期数据的公司。收入筛选的样本范围由 income_sheet 当前期确定，
+  其他指标 LEFT JOIN 补齐，不得因 core 表或前期缺行缩小样本；缺值单列待定。
 
 ### C. SELECT 拼装
 - 只 SELECT standard_fields 内的字段，严禁额外臆造或把原料字段算成结果列。
@@ -187,6 +214,8 @@ _SQL_DETAIL_PRE = """### A. 字段→表映射（每个 SELECT 字段先反查�
 
 ### E. 硬性禁令
 - 严禁在 SELECT 写任何数学公式/除法列（除法表达式只允许出现在 rank 的 ORDER BY）；占比换算由 analysis 侧完成。
+  明确单季查询返回本期与前期累计原料并使用 __current / __previous 后缀区分，由程序差分与筛选；
+  禁止将累计值直接声称为单季；百分比、增长率和存量字段不得直接差分。
 - 严禁编造 yoy/qoq 字段：白名单内 yoy/qoq 仅 operating_revenue_yoy_growth、net_profit_yoy_growth、net_profit_excl_non_recurring_yoy、operating_revenue_qoq_growth、net_profit_qoq_growth、asset_total_assets_yoy_growth、liability_total_liabilities_yoy_growth、net_cash_flow_yoy_growth；费用类科目无 yoy 时改查跨年原始值。
 - **严禁金额单位换算**：库内金额列除 `cash_flow_sheet.net_cash_flow`（元）外全部是万元，同单位直接相除；**禁止**在金额列间乘除 10000
   （反例：`operating_cf_net_amount / (net_profit_10k_yuan * 10000)` → 比值缩小 10^4 倍、区间筛选恒 0 行，即 B-33 事故）。
@@ -214,9 +243,12 @@ _ANALYSIS_TASK = """
 #### 核心原则
 1.  **严格基于数据**：所有回复必须完全基于【查询结果】，严禁编造任何未出现的数字或原因。
 2.  **意图决定文风**：你必须先分析【用户问题】的意图，然后从以下两种模式中选择一种进行回复。
-3.  **单一样本逻辑判定（新增关键逻辑）**：
-    -   **场景**：当用户询问“谁最高”、“排名”、“对比”等比较类问题，但【查询结果】中**仅包含一家公司**的数据时。
-    -   **处理**：**必须**直接认定该公司为“最高”或“胜出者”，并以肯定语气回答用户，**严禁**提示“只查到一个数据”或仅罗列数据而不回答问题。
+3.  **样本覆盖边界**：比较或排名仅返回一家公司时，只能陈述已查到的该公司数据。
+    缺其他候选不能认定它在行业或题目指定全集中最高；明确本次覆盖范围，不能隐瞒缺失样本。
+4.  **描述与归因分开**：投资活动现金流出、购建固定资产支出或在建工程不是种植基地等特定项目
+    的投入明细，毛利率、净利率及收入变化也不是该项目收益。没有同项目、同期间投入和收益
+    对应证据时不能计算ROI，不把共同变化写成直接推动或显著正相关，不以支出为零断言无投入。
+    只报告数据趋势，项目措施与实际效果须由独立研报原文支持。
 
 #### 响应模式选择
 

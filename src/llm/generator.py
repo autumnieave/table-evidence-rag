@@ -121,7 +121,10 @@ class LLMGenerator:
                     response = self.client.chat.completions.create(**create_kwargs)
                 except Exception as exc:  # noqa: BLE001
                     if "stream_options" in create_kwargs and self._is_stream_options_unsupported(exc):
-                        logger.warning("供应商不支持 stream_options，回退为不请求流式 usage: %s", exc)
+                        logger.warning(
+                            "供应商不支持 stream_options，回退为不请求流式 usage（error_type=%s）",
+                            type(exc).__name__,
+                        )
                         create_kwargs.pop("stream_options", None)
                         trace = get_trace()
                         if trace is not None:
@@ -152,7 +155,10 @@ class LLMGenerator:
                     return response.choices[0].message.content
 
             except Exception as e:
-                logger.error(f"LLM生成失败 (尝试 {attempt+1}/{self.config.MAX_RETRIES}): {str(e)}")
+                logger.error(
+                    "LLM 生成失败（尝试 %d/%d，error_type=%s）",
+                    attempt + 1, self.config.MAX_RETRIES, type(e).__name__,
+                )
                 if attempt < self.config.MAX_RETRIES - 1:
                     time.sleep(2 ** attempt)
                 else:

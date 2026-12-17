@@ -31,14 +31,14 @@ _IGNORED_METRIC_TERMS = {"同比", "环比", "增速", "增长率", "占比"}
 #: 按长度倒序，保证“投资活动现金流量净额”优先于“现金流”。
 _QUERY_METRIC_TERMS: Tuple[str, ...] = tuple(sorted(
     (set(METRIC_TERMS) | {
-        "营业总收入", "营收", "归母净利", "扣非净利", "利润总额",
+        "营业总收入", "营收", "归母净利", "归属母公司净利润", "归母净利率", "扣非净利", "利润总额",
         "投资性现金流量净额", "投资活动产生的现金流量净额", "投资活动现金流量净额",
         "投资性现金流", "投资活动现金流", "投资现金流",
         "经营活动产生的现金流量净额", "经营活动现金流量净额", "经营活动现金流",
         "筹资活动产生的现金流量净额", "筹资活动现金流量净额", "筹资活动现金流",
         "研发费用占比", "研发费用率", "研发投入占比", "销售毛利率", "销售净利率",
-        "净资产收益率", "每股收益", "每股净资产", "市盈率", "市净率",
-        "EV/EBITDA", "P/E", "P/B", "ROE", "ROA", "EPS", "PE", "PB",
+        "净资产收益率", "每股收益", "每股净资产", "市盈率", "市净率", "净负债比率",
+        "EV/EBITDA", "P/E", "P/B", "ROE", "ROA", "ROIC", "EPS", "PE", "PB",
     }) - _IGNORED_METRIC_TERMS,
     key=lambda value: (-len(value), value),
 ))
@@ -51,8 +51,7 @@ _METRIC_ALIASES: Tuple[Tuple[str, str], ...] = (
     ("现金流净额", "现金流量净额"),
     ("营业总收入", "营业收入"),
     ("营收", "营业收入"),
-    ("归母净利", "归母净利润"),
-    ("扣非净利", "扣非净利润"),
+    ("归属母公司", "归母"),
     ("研发费用占比", "研发费用"),
     ("研发费用率", "研发费用"),
     ("研发投入占比", "研发投入"),
@@ -90,6 +89,7 @@ def _normalize_metric(text: str) -> str:
     value = _PUNCT_RE.sub("", str(text or "").upper())
     for old, new in _METRIC_ALIASES:
         value = value.replace(old, new)
+    value = re.sub(r"(归母|扣非)净利(?!润|率)", r"\1净利润", value)
     value = value.replace("的", "")
     # ``市盈率(P/E)`` 先被去标点成 ``市盈率PE``，再替换成 ``PEPE``；折叠重复 token。
     for duplicated, token in (("PEPE", "PE"), ("PBPB", "PB"), ("PSPS", "PS"),
@@ -130,9 +130,15 @@ def extract_query_metrics(query: str) -> Tuple[str, ...]:
     """从问题中抽指标家族；返回**归一后**、去掉上位词重复的列表。"""
     upper = str(query or "").upper()
     selected = []
+    occupied = []
     for term in _QUERY_METRIC_TERMS:
-        if term.upper() not in upper:
+        matches = [
+            match for match in re.finditer(re.escape(term.upper()), upper)
+            if not any(match.start() < end and match.end() > start for start, end in occupied)
+        ]
+        if not matches:
             continue
+        occupied.extend(match.span() for match in matches)
         normalized = _normalize_metric(term)
         if normalized and normalized not in selected:
             selected.append(normalized)

@@ -42,7 +42,7 @@ _STATS_ENV = "OUTPUT_CONTRACT_STATS"
 ALLOWED_AGENTS: tuple = ("financial", "research")
 #: SQL 生成产物允许的语句首关键字
 _SQL_ALLOWED_HEADS = ("select", "with", "(")
-#: SQL 危险/变更关键字（静态粗筛，详细校验仍走 tools/sql_validator + sql_guard 三层防线）
+#: SQL 危险/变更关键字（静态粗筛，原生财务查询由 tools.sql_validator 校验字段、限制行数并检查编译结果）
 _SQL_BANNED_KEYWORDS = (
     "insert", "update", "delete", "drop", "alter", "create",
     "truncate", "grant", "revoke", "set", "load", "replace into",
@@ -111,7 +111,7 @@ class ContractStats:
             with self.path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(event, ensure_ascii=False) + "\n")
         except OSError as exc:  # 落盘失败不影响校验主流程
-            logger.warning("输出契约统计落盘失败（%s）: %s", self.path, exc)
+            logger.warning("输出契约统计落盘失败（error_type=%s）", type(exc).__name__)
 
     def record_fallback(self, template_id: str, category: str, detail: str = "") -> None:
         """记录一次兜底话术命中（B-18）：按 template_id 单调计数，事件落盘 kind=fallback。

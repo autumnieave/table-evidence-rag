@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """全量 80 题 SQL 回归（原生链路版）——复刻基线 batch_test.py 的「Agent 多轮累积」口径。
 
-口径说明（与 docs/SQL编译修复前后对比报告.md 第十三节 224/224 完全对齐）：
+SQL 回归计分口径：
 - 每题同 user_id，逐子问题走 RAGPipeline.agent_query() → Agent 编排循环；
 - 财务工具调用走原生 SQL 链路（tools.native_financial，路线 3 替代 Dify）：
   SQL 生成 → 三层防线（静态校验 + MySQL 编译重试）→ 执行 → 分析 → ECharts 图表，

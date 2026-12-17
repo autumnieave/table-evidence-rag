@@ -198,12 +198,16 @@ class QdrantClientWrapper:
         Returns:
             检索结果列表，每项包含id、score、payload
         """
+        options = {}
+        if getattr(self.config, "VECTOR_SEARCH_EXACT", False):
+            options["search_params"] = models.SearchParams(exact=True)
         results = self.client.query_points(
             collection_name=self.config.QDRANT_COLLECTION_NAME,
             query=query_vector,  # 参数名从 query_vector 变为 query
             limit=limit,
             with_payload=True,
-            query_filter=query_filter
+            query_filter=query_filter,
+            **options,
         )
 
         formatted_results = []
@@ -245,7 +249,10 @@ class QdrantClientWrapper:
                 )
                 logger.info("payload index 已创建：%s (%s)", field, schema)
             except Exception as exc:  # 已存在 / 旧版本不支持：不阻塞重建
-                logger.warning("payload index 跳过：%s (%s): %s", field, schema, exc)
+                logger.warning(
+                    "payload index 跳过（field=%s schema_type=%s error_type=%s）",
+                    field, type(schema).__name__, type(exc).__name__,
+                )
 
     def scroll_all(self, batch_size: int = 1000) -> List[Dict[str, Any]]:
         """滚动读取集合全部点（id + payload），用于构建 BM25 等非向量索引。

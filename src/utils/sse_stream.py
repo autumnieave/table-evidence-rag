@@ -273,7 +273,8 @@ class SSEResumeStore:
 
     def _degrade(self, op: str, exc: Exception) -> None:
         self.degraded = True
-        self.last_error = str(exc)
+        self.last_error = type(exc).__name__
         logger.warning(
-            "sse_resume_redis_failed op=%s fallback=memory error=%s", op, exc
+            "sse_resume_redis_failed op=%s fallback=memory error_type=%s",
+            op, type(exc).__name__,
         )

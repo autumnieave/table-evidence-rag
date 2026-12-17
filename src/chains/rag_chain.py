@@ -14,12 +14,14 @@ from langchain_qdrant import QdrantVectorStore
 from langchain_core.documents import Document
 
 from config.rag_config import get_config
+from core.evidence_context import strip_generated_descriptions
 from prompts.rag import build_rag_chat_prompt, format_history
 
 logger = logging.getLogger(__name__)
 
 
-def format_docs(docs):
+def format_docs(docs: List[Document]) -> str:
+    """格式化检索正文，清除固定标记的自动说明；没有有效正文时明确提示。"""
     print(f"[DEBUG] 检索到 {len(docs)} 个文档")
     if not docs:
         print("[DEBUG] 文档列表为空")
@@ -28,7 +30,9 @@ def format_docs(docs):
     contents = []
     for i, doc in enumerate(docs):
         if hasattr(doc, 'page_content') and doc.page_content:
-            contents.append(doc.page_content)
+            cleaned = strip_generated_descriptions(doc.page_content)
+            if cleaned.strip():
+                contents.append(cleaned)
         else:
             print(f"[DEBUG] 文档 {i} 的 page_content 为空或不存在")
     

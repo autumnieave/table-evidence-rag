@@ -350,9 +350,13 @@ def split_documents(
     bp_chars = 0
     total_in_chars = sum(len(d.get("content") or "") for d in documents)
 
-    for doc in documents:
+    for document_index, doc in enumerate(documents):
         content = doc["content"]
         metadata = doc["metadata"]
+        source_identity = (
+            metadata.get("source") or metadata.get("file_path")
+            or metadata.get("filename") or document_index
+        )
         if strip_boilerplate:
             content, removed = strip_trailing_boilerplate(content)
             if removed:
@@ -477,9 +481,10 @@ def split_documents(
             if not chunk_text:
                 continue
             content_hash = hashlib.md5(chunk_text.encode('utf-8')).hexdigest()
-            if content_hash in seen_hashes:
+            dedup_key = (source_identity, "prose", content_hash)
+            if dedup_key in seen_hashes:
                 continue
-            seen_hashes.add(content_hash)
+            seen_hashes.add(dedup_key)
             chunk_metadata = metadata.copy()
             chunk_metadata.update({
                 "chunk_index": idx,
@@ -499,9 +504,10 @@ def split_documents(
             if not chunk_text:
                 continue
             content_hash = hashlib.md5(chunk_text.encode('utf-8')).hexdigest()
-            if content_hash in seen_hashes:
+            dedup_key = (source_identity, extra.get("chunk_id", "legacy_table"), content_hash)
+            if dedup_key in seen_hashes:
                 continue
-            seen_hashes.add(content_hash)
+            seen_hashes.add(dedup_key)
             chunk_metadata = metadata.copy()
             chunk_metadata.update({
                 "chunk_index": len(text_chunks) + idx,
@@ -516,9 +522,10 @@ def split_documents(
             if not chunk_text:
                 continue
             content_hash = hashlib.md5(chunk_text.encode('utf-8')).hexdigest()
-            if content_hash in seen_hashes:
+            dedup_key = (source_identity, extra.get("chunk_id", "row_fact"), content_hash)
+            if dedup_key in seen_hashes:
                 continue
-            seen_hashes.add(content_hash)
+            seen_hashes.add(dedup_key)
             chunk_metadata = metadata.copy()
             chunk_metadata.update({
                 "chunk_index": len(text_chunks) + len(table_chunks) + idx,

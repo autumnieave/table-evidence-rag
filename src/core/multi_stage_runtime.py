@@ -114,7 +114,7 @@ class MultiStageRuntime:
             self.warmup_status = "ok"
         except Exception as exc:  # noqa: BLE001
             self.warmup_status = "failed"
-            logger.warning("multi_stage_warmup_failed query=%s error=%s", query, exc)
+            logger.warning("multi_stage_warmup_failed error_type=%s", type(exc).__name__)
         self.warmup_ms = round((time.perf_counter() - t0) * 1000, 2)
         return {
             "status": self.warmup_status,
@@ -151,13 +151,13 @@ def load_known_entities(
         if names:
             return tuple(names), "qdrant"
     except Exception as exc:  # noqa: BLE001
-        logger.warning("词表从 Qdrant 加载失败，降级到元数据 Excel：%s", exc)
+        logger.warning("词表从 Qdrant 加载失败，降级到元数据 Excel（error_type=%s）", type(exc).__name__)
     try:
         names = sorted(str(item).strip() for item in load_stock_vocabulary(config.EXCEL_METADATA_PATH) if str(item).strip())
         if names:
             return tuple(names), "excel"
     except Exception as exc:  # noqa: BLE001
-        logger.warning("词表从 Excel 加载失败（实体审计关闭）：%s", exc)
+        logger.warning("词表从 Excel 加载失败（实体审计关闭，error_type=%s）", type(exc).__name__)
     logger.warning("known_entities 为空：多阶段检索将不启用实体审计/定向重试")
     return (), "none"
 

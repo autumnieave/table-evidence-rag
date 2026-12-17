@@ -11,7 +11,7 @@
   ``(analysis, image_path, sql, 剩余错误)``。
 
 设计：纯逻辑 + 依赖注入（``ask`` 为可调用对象），不直接依赖 MySQL/网络，
-便于单测（tests/test_sql_guard.py，零外部依赖）。
+便于单测（tests/finance/test_sql_guard.py，零外部依赖）。
 """
 
 from __future__ import annotations
@@ -179,6 +179,8 @@ def call_with_guard(
         last_errors = errs
         if not errs:
             break
-        logger.warning("SQL 校验未通过（第 %d/%d 次尝试）：%s",
-                       attempt + 1, retries + 1, errs[:2])
+        logger.warning(
+            "SQL 校验未通过（第 %d/%d 次尝试，error_count=%d）",
+            attempt + 1, retries + 1, len(errs),
+        )
     return analysis, img_path, sql_text, last_errors

@@ -34,6 +34,9 @@ class ConversationState:
     user_id: str = "default"                # 会话标识
     rounds: List[Dict[str, Any]] = field(default_factory=list)
     sql: str = ""                           # 最近一次工具调用产生的 SQL
+    financial_context: Dict[str, Any] = field(default_factory=dict)
+    evidence_contract: Dict[str, Any] = field(default_factory=dict)
+    evidence_observation: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         """序列化为可 JSON 存储的字典（filters/status 展开为原生类型）"""
@@ -48,6 +51,9 @@ class ConversationState:
             "user_id": self.user_id,
             "rounds": list(self.rounds),
             "sql": self.sql,
+            "financial_context": dict(self.financial_context),
+            "evidence_contract": dict(self.evidence_contract),
+            "evidence_observation": dict(self.evidence_observation),
         }
 
     @classmethod
@@ -71,4 +77,7 @@ class ConversationState:
             user_id=str(data.get("user_id") or "default"),
             rounds=list(data.get("rounds") or []),
             sql=str(data.get("sql") or ""),
+            financial_context=dict(data.get("financial_context") or {}),
+            evidence_contract=dict(data.get("evidence_contract") or {}),
+            evidence_observation=dict(data.get("evidence_observation") or {}),
         )

@@ -11,9 +11,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# 项目代码（#4 入口收敛：uvicorn app.api:app；⑤ 收口后业务包在 src/，根目录留 CLI 启动器与 eval/scripts）
-# 大数据目录经 .dockerignore 排除，需通过卷挂载或宿主机构建索引
-COPY . .
+COPY src/ ./src/
+COPY scripts/ ./scripts/
+COPY eval/ ./eval/
+COPY cli.py pyproject.toml README.md LICENSE ./
+COPY database/schema.sql database/create_readonly_user.sql ./database/
 
 # 输出目录
 RUN mkdir -p result database

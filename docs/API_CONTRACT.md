@@ -77,7 +77,7 @@ data: {"type":"done"}
 
 ```text
 id: 45
-data: {"type":"error","message":"upstream timeout after 30s","retryable":true}
+data: {"type":"error","message":"请求处理失败，请稍后重试。请提供 X-Trace-Id 以便排查。","retryable":true}
 
 ```
 
@@ -91,6 +91,7 @@ data: {"type":"error","message":"upstream timeout after 30s","retryable":true}
 | 多 Agent 单个子任务异常 | 并行子任务各自捕获异常，其余子任务继续；全部为空时返回“抱歉，未能完成查询。” | HTTP 200 + 兜底文案 |
 | Agent 汇总 JSON 非法 | 契约闸门拒绝透传原始 JSON，替换为可读兜底并记录格式事件 | HTTP 200 + 兜底文案 |
 | 网络超时 / 上游 429 / 5xx | SSE 推送 `error`，`retryable=true` | 可安全重试 |
+| `/chat`、`/chat/clarify` 内部异常 | 返回通用 500 提示；详细异常仅保留错误类型 | 用响应头 `X-Trace-Id` 关联服务端日志 |
 | 参数缺失 / `mode` 非枚举 | HTTP 422（FastAPI 校验） | 不可重试，需修正请求 |
 | 业务拒答（口径不匹配/无数据） | 正常返回结构化拒答文案，不作为异常抛出 | HTTP 200 + 拒答话术；若以 `error` 帧透传则 `retryable=false` |
 | 用户级限流（默认 20 req/min） | 返回 429，并带 `Retry-After` 秒数 | 按 `Retry-After` 退避 |

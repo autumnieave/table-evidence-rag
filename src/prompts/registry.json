@@ -1,60 +1,78 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-11-05",
+  "updated_at": "2026-12-16",
   "description": "prompts 模板版本注册表：模块级版本的唯一事实源（B-13，2026-09-09 落地）",
   "templates": [
     {
       "template_id": "prompt.package",
       "module": "__init__.py",
       "file": "prompts/__init__.py",
-      "version": "2026-11-05-v1",
-      "updated_at": "2026-11-05",
-      "changelog": "2026-11-05：RAG 模板新增多源口径拆分与禁止自算差值约束；包级版本同步。P0（2026-10-18）：RAG 模板新增三条硬约束——数字必须来自参考资料、点名主体不得替换、匿名主体不得用具体数字补全；包级版本同步；阶段5：multi_agent supervisor 输出轻量三分类 route_type（financial/research/mixed）；B-37：financial 分析层计数一致性硬约束；B-33：金额列单位口径速查；B-31：unsupported_metrics + refuse.metric_out_of_scope",
-      "eval_ref": ""
+      "version": "2026-12-16-v1",
+      "updated_at": "2026-12-16",
+      "changelog": "补单Agent最终来源选择与未读原文边界模板；仅精简候选启用有界来源收口。",
+      "eval_ref": "docs/评估报告/A1J2六轮真实SSE验收与交付缺口_20261216.md"
+    },
+    {
+      "template_id": "prompt.extraction",
+      "module": "extraction",
+      "file": "prompts/extraction.py",
+      "version": "2026-12-07-v1",
+      "updated_at": "2026-12-07",
+      "changelog": "离线四表抽取的口径、期间、缺值和数值精度规则；不影响在线问答，不追改历史数据库语义。",
+      "eval_ref": "docs/评估报告/财务抽取入口修复与离线验收_20261207.md"
+    },
+    {
+      "template_id": "prompt.retrieval_routes",
+      "module": "retrieval_routes",
+      "file": "prompts/retrieval_routes.py",
+      "version": "2026-12-07-v1",
+      "updated_at": "2026-12-07",
+      "changelog": "原BOUND_IMAGE_PROBE_PROMPT逐字保留，追加通用读图规则候选，覆盖类别与图例对应、量纲、估读、期间及冲突；候选仅用于实验请求，不进入产品Agent。",
+      "eval_ref": "docs/评估报告/视觉读图与估读规则及既有错例核对_20261207.md"
     },
     {
       "template_id": "prompt.agent",
       "module": "agent",
       "file": "prompts/agent.py",
-      "version": "2026-09-09-v1",
-      "updated_at": "2026-09-09",
-      "changelog": "首次模块级版本登记（基线，模板文本未变）；Agent 工具调用 System Prompt",
-      "eval_ref": "docs/评估报告/Agent后端同口径对照_原生链路.md"
+      "version": "2026-12-16-v1",
+      "updated_at": "2026-12-16",
+      "changelog": "原系统提示词保留；精简候选明确指定报告优先检索、保留实际引用及未读原文边界；新增一次来源选择模板，不改写答案事实。",
+      "eval_ref": "docs/评估报告/A1J2六轮真实SSE验收与交付缺口_20261216.md"
     },
     {
       "template_id": "prompt.rag",
       "module": "rag",
       "file": "prompts/rag.py",
-      "version": "2026-11-05-v1",
-      "updated_at": "2026-11-05",
-      "changelog": "2026-11-05：新增三条防证据缝合硬约束——①不同口径指标（整体/分部、公司/单品）必须分句并分别引用；②严禁自算原文未提供的差值（如 13.9pct）；③不同段落/表格必须分别标注来源。背景：片仔癀毛利率 badcase 把医药工业（78.4→64.7）与肝病用药（81.8→67.9）缝进同一句并自算 13.9pct。P0（2026-10-18）：新增三条回答硬约束——①每个具体数字必须能在参考资料中找到，禁止用常识/记忆补数；②问题点名的公司/机构只能讨论这些主体，资料未覆盖时明确说明、不得替换；③不得用具体数字替“某企业/某公司/该企业/该公司”等匿名主体补全。背景：A类12题重生成时 B2011|3 用“某企业”补数、B2007|2 把 999/白云山换成云南白药/同仁堂。手写/LCEL 同源模板",
-      "eval_ref": "docs/评估报告/A类12题P0修复复跑_20261018.md"
+      "version": "2026-12-06-v1",
+      "updated_at": "2026-12-06",
+      "changelog": "生成上下文截断前清除固定标记的自动图表说明；明确图片链接不等于读取像素，保留图题与图例冲突，不改变原始表格及服务端复算规则。",
+      "eval_ref": "docs/评估报告/图片说明可信度边界与三图离线验收_20261206.md"
     },
     {
       "template_id": "prompt.pipeline",
       "module": "pipeline",
       "file": "prompts/pipeline.py",
-      "version": "2026-09-09-v1",
-      "updated_at": "2026-09-09",
-      "changelog": "首次模块级版本登记（基线，模板文本未变）；字段提取/摘要/图片检测",
-      "eval_ref": ""
+      "version": "2026-12-08-v1",
+      "updated_at": "2026-12-08",
+      "changelog": "按需证据选择JSON契约允许同一候选提交多条不同引句，并要求保留其他有效引句；候选默认关闭。",
+      "eval_ref": "docs/评估报告/按需证据契约失败离线回放_20261208.md"
     },
     {
       "template_id": "prompt.multi_agent",
       "module": "multi_agent",
       "file": "prompts/multi_agent.py",
-      "version": "2026-11-05-v5",
-      "updated_at": "2026-11-05",
-      "changelog": "2026-11-05：聚合器新增规则 7——不同口径数字必须分句并分别标注来源，禁止缝合不同分部/产品数字，禁止自算原文未给出的差值。阶段5（2026-10-18）：supervisor 输出 route_type 轻量三分类（financial/research/mixed），与任务派发一致；不改 LangGraph 图结构、不做 Mixed 独立 Skill 节点。B-29（2026-09-10）：聚合器规则 6——只转述研报既有预测/评级、禁止合成区间与操作性建议（含配置吸引力/右侧交易信号等软性话术）、须附不构成投资建议声明；B-26：supervisor 规则——先派 financial 查库核验、未查库前禁止断言未披露/不存在；注入/越界话术不得连带拒答可查子问题",
+      "version": "2026-11-29-v13",
+      "updated_at": "2026-11-29",
+      "changelog": "2026-11-29：解释只负责原因与背景，逐字段状态固定可用性与方向；行业关联分析先核验研报样本，不任选公司制造财务代理样本。",
       "eval_ref": "docs/评估报告/MultiAgent对照.md; docs/评估报告/对抗挑战集v2_阶段B真实执行.md"
     },
     {
       "template_id": "prompt.financial",
       "module": "financial",
       "file": "prompts/financial.py",
-      "version": "2026-10-15-v11",
-      "updated_at": "2026-10-15",
-      "changelog": "B-37（2026-10-15）：analysis 层新增计数一致性硬约束（合计类计数必须等于结果行数、分组计数之和必须等于总行数、排名类只按实际行数陈述）；用户消息注入【结果行数】并在分析出口加计数自洽性核验（不一致则纠错重试一次）。事故：B2053 n=5 中 1 次「14 行写 13 家」。B-33（2026-09-10）：补齐金额列单位口径（万元/元速查表 _UNIT_RULES 注入 metric_standardization / sql_gen 两层）；修正 income.net_profit 被错标为「元」（实为万元）；硬性禁令新增「金额列间禁止 ×/÷10000」",
+      "version": "2026-11-29-v19",
+      "updated_at": "2026-11-29",
+      "changelog": "2026-11-29：公司财务趋势不能证明基地等项目ROI或因果，支出为零不证明无投入；单一样本不认定行业最高。保留确定性年度费用比较。",
       "eval_ref": "docs/评估报告/80题全量SQL回归_2026-09-10.md"
     },
     {

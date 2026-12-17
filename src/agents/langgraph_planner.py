@@ -2,7 +2,7 @@
 agents/langgraph_planner.py
 LangGraph 版 Agent 规划器（实验）—— 与 agents/planner.py 的 AgentPlanner 同接口、同输出契约。
 
-设计对照（详见 docs/LangGraph对照.md）：
+设计对照（详见 docs/modules/03-agent.md）：
 - 自研 AgentPlanner：while 循环 + Function Calling（最多 10 轮），状态隐式保存在 messages 列表。
 - LangGraphPlanner：同一 prompt / 同一 tools / 同一工具执行，改为 StateGraph 显式状态机
   （call_model → 条件边 → tools → 条件边 → finalize），状态显式、可打断、可可视化。
@@ -21,8 +21,12 @@ from typing import Any, Callable, Dict, List, Optional, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from agents.planner import _merge_chart_json, call_financial_chatflow
+from agents.source_routing import explicit_source_tasks
+from agents.tool_payload import model_tool_messages
+from agents.final_sources import finalize_single_agent_result
 from prompts.agent import AGENT_SYSTEM_PROMPT
 from tools.tools_registry import get_agent_tools
+from memory.runtime import PlannerCallbacks, planner_turn
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +41,7 @@ class AgentState(TypedDict, total=False):
     user_id: str
     result: Optional[Dict[str, Any]]
     last_active: float  # checkpoint 记忆新鲜度（超时视为新话题）
+    completed_messages: List[Dict[str, Any]]
 
 
 def _assistant_to_dict(message: Any) -> Dict[str, Any]:
@@ -58,7 +63,7 @@ def _assistant_to_dict(message: Any) -> Dict[str, Any]:
     return {"role": "assistant", "content": message.content, "tool_calls": tool_calls}
 
 
-class LangGraphPlanner:
+class LangGraphPlanner(PlannerCallbacks):
     """LangGraph 版 Agent 规划器（实验）：StateGraph 编排，与 AgentPlanner 输出契约一致。
 
     Attributes:
@@ -101,10 +106,10 @@ class LangGraphPlanner:
                 saver = RedisSaver(redis_url=url)
                 saver.setup()
                 self._redis_saver = saver
-                logger.info("LangGraph checkpoint 已启用（redis: %s）", url)
+                logger.info("LangGraph checkpoint 已启用（backend=redis）")
                 return saver
             except Exception as exc:  # noqa: BLE001
-                logger.warning("LangGraph redis checkpoint 初始化失败，降级 sqlite: %s", exc)
+                logger.warning("LangGraph redis checkpoint 初始化失败，降级 sqlite（error_type=%s）", type(exc).__name__)
                 backend = "sqlite"
         if backend == "sqlite":
             try:
@@ -115,10 +120,10 @@ class LangGraphPlanner:
                 Path(path).parent.mkdir(parents=True, exist_ok=True)
                 conn = sqlite3.connect(path, check_same_thread=False)
                 self._sqlite_conn = conn
-                logger.info("LangGraph checkpoint 已启用（sqlite: %s）", path)
+                logger.info("LangGraph checkpoint 已启用（backend=sqlite）")
                 return SqliteSaver(conn)
             except Exception as exc:  # noqa: BLE001
-                logger.warning("LangGraph sqlite checkpoint 初始化失败，降级为内存: %s", exc)
+                logger.warning("LangGraph sqlite checkpoint 初始化失败，降级为内存（error_type=%s）", type(exc).__name__)
         if backend == "none":
             return None
         from langgraph.checkpoint.memory import MemorySaver  # noqa: PLC0415
@@ -172,9 +177,10 @@ class LangGraphPlanner:
         self._emit("thinking")
         response = self.client.chat.completions.create(
             model=self.config.LLM_MODEL,
-            messages=state["messages"],
+            messages=model_tool_messages(state["messages"], self.config),
             tools=get_agent_tools(),
             tool_choice="auto",
+            max_tokens=self.config.MAX_TOKENS,
             # qwen3.5-plus 推理模型：统一关闭思考避免耗尽 max_tokens（RAGConfig.AGENT_ENABLE_THINKING 可开）
             extra_body={"enable_thinking": self.config.AGENT_ENABLE_THINKING},
         )
@@ -188,6 +194,14 @@ class LangGraphPlanner:
         for tool_call in last.get("tool_calls") or []:
             name = tool_call["function"]["name"]
             args = json.loads(tool_call["function"]["arguments"] or "{}")
+            # 保留原始来源约束；仅覆盖已确定的单来源工具参数，不合并独立子任务。
+            history = state["messages"]
+            user_index = next((i for i in range(len(history)-1, -1, -1) if history[i].get("role") == "user"), None)
+            if user_index is not None:
+                scoped = explicit_source_tasks(str(history[user_index].get("content") or ""), history[:user_index])
+                if len(scoped) == 1 and name in {"search_reports", "query_financial_and_visualize"}:
+                    name = "search_reports" if scoped[0]["agent"] == "research" else "query_financial_and_visualize"
+                    args = {**args, "query": scoped[0]["query"]}
             result = self._run_tool(name, args, state.get("user_id", "default"))
             messages.append({
                 "role": "tool",
@@ -201,7 +215,7 @@ class LangGraphPlanner:
         if func_name == "search_reports":
             self._emit("search_reports")
             if getattr(self, "verbose", True):
-                print(f"[LangGraph-Agent] 执行 search_reports，查询 {args.get('query')}")
+                print(f"[LangGraph-Agent] 执行 search_reports（query_chars={len(args.get('query') or '')}）")
             result_dict = (
                 self.rag.query(args.get("query", ""), verbose=False, stream_callback=self.on_chunk)
                 if getattr(self, "on_chunk", None) is not None
@@ -211,7 +225,7 @@ class LangGraphPlanner:
         if func_name == "query_financial_and_visualize":
             self._emit("query_financial")
             if getattr(self, "verbose", True):
-                print(f"[LangGraph-Agent] 执行 query_financial_and_visualize，查询 {args.get('query')}")
+                print(f"[LangGraph-Agent] 执行 query_financial_and_visualize（query_chars={len(args.get('query') or '')}）")
             return call_financial_chatflow(self.rag, args.get("query", ""), user_id=user_id)
         return f"未知工具: {func_name}"
 
@@ -234,11 +248,12 @@ class LangGraphPlanner:
         content = (last.get("content") or "").strip()
         if not content:
             return {"result": {"content": "抱歉，处理超时，请简化问题后重试。", "image": [], "references": []}}
-        try:
-            result = json.loads(content)
-        except json.JSONDecodeError:
-            result = {"content": content, "image": [], "references": []}
-        return {"result": _merge_chart_json(result, state["messages"])}
+        result = finalize_single_agent_result(
+            content, state["messages"][:-1], self.client, self.config,
+        )
+        if not getattr(self.config, "AGENT_TOOL_PAYLOAD_COMPACT", False):
+            result = _merge_chart_json(result, state["messages"])
+        return {"result": result}
 
     def _emit(self, stage: str) -> None:
         """发射前端阶段事件（stage 回调，未注入时忽略）。"""
@@ -247,15 +262,17 @@ class LangGraphPlanner:
             cb(stage)
 
     def _load_memory(self, history: Optional[List[Dict[str, Any]]], config: Dict[str, Any]) -> List[Dict[str, Any]]:
-        """从 checkpoint 读回该 user_id 上次会话作为记忆；超时/不存在则退回传入 history。
+        """显式history优先；仅未提供时从checkpoint恢复历史。
 
         Args:
-            history: RAGPipeline 传入的多轮历史（checkpoint 可用时被忽略）
+            history: RAGPipeline业务历史，空列表明确表示新会话
             config: LangGraph 运行配置（含 thread_id=user_id）
 
         Returns:
             本轮回话基础消息列表（可能为空）
         """
+        if history is not None:
+            return list(history)
         if self._checkpointer is None:
             return list(history or [])
         try:
@@ -268,9 +285,11 @@ class LangGraphPlanner:
             timeout = int(getattr(self.config, "CONVERSATION_TIMEOUT_SECONDS", 1800))
             if time.time() - last_active > timeout:
                 return []  # 超时视为新话题，不携带历史
+            if "completed_messages" in values:
+                return self._trim_messages(values["completed_messages"])
             return self._trim_messages(msgs)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("LangGraph checkpoint 读取失败，退回传入历史: %s", exc)
+            logger.warning("LangGraph checkpoint 读取失败，退回传入历史（error_type=%s）", type(exc).__name__)
             return list(history or [])
 
     def _trim_messages(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -290,6 +309,7 @@ class LangGraphPlanner:
         return head + keep
 
     # ── 入口 ───────────────────────────────────────────────────────────
+    @planner_turn
     def execute(
         self,
         user_query: str,
@@ -314,15 +334,9 @@ class LangGraphPlanner:
         base = self._load_memory(history, config)
         messages: List[Dict[str, Any]] = [{"role": "system", "content": AGENT_SYSTEM_PROMPT}]
         if base:
-            # checkpoint 历史已含 system 提示词则直接续用；传入 history 保持原 12 条截断口径
-            if (base[0] or {}).get("role") == "system":
-                messages = list(base)
-            else:
-                messages.extend(base[-12:])
+            body = [message for message in base if message.get("role") != "system"]
+            messages.extend(self._trim_messages(body) if history is None else body[-12:])
         messages.append({"role": "user", "content": user_query})
-        self.verbose = verbose
-        self.on_stage = on_stage
-        self.on_chunk = on_chunk
         if on_stage:
             on_stage("parse")
         output = self._graph.invoke(
@@ -331,13 +345,20 @@ class LangGraphPlanner:
                 "rounds": 0,
                 "user_id": user_id,
                 "result": None,
+                "completed_messages": messages[:-1],
             },
             config,
         )
         # 记录本轮活跃时间，供下次 execute 判断 checkpoint 是否超时
         if self._checkpointer is not None:
             try:
-                self._graph.update_state(config, {"last_active": time.time()})
+                completed = messages + [{
+                    "role": "assistant", "content": json.dumps(output["result"], ensure_ascii=False),
+                }]
+                self._graph.update_state(config, {
+                    "last_active": time.time(),
+                    "messages": completed, "completed_messages": completed,
+                })
             except Exception as exc:  # noqa: BLE001
-                logger.warning("LangGraph checkpoint 写回 last_active 失败: %s", exc)
+                logger.warning("LangGraph checkpoint 写回 last_active 失败（error_type=%s）", type(exc).__name__)
         return output["result"]

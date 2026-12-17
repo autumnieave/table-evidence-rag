@@ -505,7 +505,7 @@ def build_report_markdown(summary: Dict[str, Any]) -> str:
         lines.append(f"（报告结束 —— 人工复核已全部回填（{len(reviewed)}/{len(records)}）；"
                      "结论基于该次执行，不代表当前代码。）")
     else:
-        lines.append("（报告结束 —— 人工复核结论回填到上方勾选清单后，归档到 TASKS/reports 再固化）")
+        lines.append("（报告结束 —— 请将人工复核结论回填到上方勾选清单，随本次评测结果在本地归档）")
     return "\n".join(lines)
 
 

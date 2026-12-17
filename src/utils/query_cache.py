@@ -45,6 +45,36 @@ def make_cache_key(*parts: str) -> str:
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
+def answer_cache_namespace(mode: str, user_id: Optional[str], config: Any) -> str:
+    """按证据链版本及影响回答的开关隔离整答缓存，避免修复后仍读取旧引用。"""
+    revision = {
+        "implementation": "evidence-selection-20261207-v1",
+        "query_cache_version": str(getattr(config, "QUERY_CACHE_VERSION", "")),
+        "table_repair": bool(getattr(config, "TABLE_EVIDENCE_REPAIR_ENABLED", True)),
+        "evidence_selection": bool(getattr(config, "EVIDENCE_SELECTION_ENABLED", True)),
+        "min_score": getattr(config, "EVIDENCE_MIN_RERANK_SCORE", None),
+        "context_top_n": getattr(config, "GENERATOR_CONTEXT_TOP_N", 10),
+        "rerank_top_n": getattr(config, "RERANK_TOP_N", 10),
+        "agent_reliability": bool(getattr(config, "AGENT_RELIABILITY_ENABLED", False)),
+    }
+    if mode == "agent":
+        revision["financial_context"] = "resolved-clarification-contract-20261208-v2"
+    if getattr(config, "ADAPTIVE_EVIDENCE_ENABLED", False):
+        revision["adaptive_evidence"] = {
+            "implementation": "adaptive-evidence-20261207-v1",
+            "model": getattr(config, "ADAPTIVE_EVIDENCE_MODEL", "qwen-flash"),
+            "max_rounds": getattr(config, "ADAPTIVE_EVIDENCE_MAX_ROUNDS", 1),
+            "max_candidates": getattr(config, "ADAPTIVE_EVIDENCE_MAX_CANDIDATES", 100),
+            "max_input_chars": getattr(config, "ADAPTIVE_EVIDENCE_MAX_INPUT_CHARS", 48000),
+            "max_candidate_chars": getattr(config, "ADAPTIVE_EVIDENCE_MAX_CANDIDATE_CHARS", 4000),
+            "max_context_chars": getattr(config, "ADAPTIVE_EVIDENCE_MAX_CONTEXT_CHARS", 20000),
+            "max_seconds": getattr(config, "ADAPTIVE_EVIDENCE_MAX_SECONDS", 90),
+            "max_output_tokens": getattr(config, "ADAPTIVE_EVIDENCE_MAX_OUTPUT_TOKENS", 1536),
+        }
+    version = make_cache_key(json.dumps(revision, sort_keys=True, ensure_ascii=False))
+    return f"{mode}:{user_id}:{version}"
+
+
 class SQLiteQueryCache:
     """SQLite 查询缓存（零外部依赖，线程安全）。"""
 
@@ -115,7 +145,7 @@ class SQLiteQueryCache:
             self._bump("hit")
             return json.loads(payload)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("query_cache.get 失败（按未命中处理）: %s", exc)
+            logger.warning("query_cache.get 失败（按未命中处理，error_type=%s）", type(exc).__name__)
             self._bump("miss")
             return None
 
@@ -135,7 +165,7 @@ class SQLiteQueryCache:
             conn.commit()
             self._bump("set")
         except Exception as exc:  # noqa: BLE001
-            logger.warning("query_cache.set 失败（忽略，不影响主流程）: %s", exc)
+            logger.warning("query_cache.set 失败（忽略，不影响主流程，error_type=%s）", type(exc).__name__)
 
     def delete(self, key: str) -> None:
         """删除单条缓存。"""
@@ -144,7 +174,7 @@ class SQLiteQueryCache:
             conn.execute("DELETE FROM query_cache WHERE key=?", (key,))
             conn.commit()
         except Exception as exc:  # noqa: BLE001
-            logger.warning("query_cache.delete 失败: %s", exc)
+            logger.warning("query_cache.delete 失败（error_type=%s）", type(exc).__name__)
 
     def clear(self) -> int:
         """清空缓存，返回删除条数。"""
@@ -154,7 +184,7 @@ class SQLiteQueryCache:
             conn.commit()
             return cur.rowcount
         except Exception as exc:  # noqa: BLE001
-            logger.warning("query_cache.clear 失败: %s", exc)
+            logger.warning("query_cache.clear 失败（error_type=%s）", type(exc).__name__)
             return 0
 
     def close(self) -> None:

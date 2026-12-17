@@ -3,7 +3,7 @@
 复用运行链路内嵌的契约事件（utils.output_contracts.ContractStats），输出各 kind 格式错误率。
 
 只跑「指标标准化」真实 LLM 小调用（10 次，成本闸门），supervisor/aggregator/SQL 三类契约
-以单测（tests/test_output_contracts.py 34 例）离线覆盖，事件落盘随 Agent 调用自动累计。
+以单测（tests/serving/test_output_contracts.py 34 例）离线覆盖，事件落盘随 Agent 调用自动累计。
 
 用法::
 

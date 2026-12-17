@@ -3,7 +3,7 @@
 
 用法::
 
-    .\\.venv\\Scripts\\python tools\\data_scripts\\sql_validator_selftest.py
+    .\\.venv\\Scripts\\python src\\tools\\data_scripts\\sql_validator_selftest.py
 """
 
 import json
@@ -15,10 +15,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import pymysql
 
+from config.rag_config import get_config
 from tools.sql_validator import load_schema, validate_sql
 
-DB_CONFIG = dict(host="127.0.0.1", port=3306, user="root", password="123456",
-                 database="financial_database", charset="utf8mb4", connect_timeout=10)
+_config = get_config()
+DB_CONFIG = dict(
+    host=_config.MYSQL_HOST, port=_config.MYSQL_PORT,
+    user=_config.MYSQL_USER, password=_config.MYSQL_PASSWORD,
+    database=_config.MYSQL_DATABASE, charset="utf8mb4", connect_timeout=10,
+)
 
 
 def main() -> None:

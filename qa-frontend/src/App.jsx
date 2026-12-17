@@ -1,6 +1,7 @@
-import React, { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect } from 'react';
 import './App.css';
 import ChartView from './ChartView';
+import { referenceAnchor, remarkEvidenceCitations, revealReference, splitReferenceEntries } from './referenceGroups';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeHighlight from 'rehype-highlight';
@@ -11,6 +12,7 @@ const API_URL = import.meta.env.VITE_API_URL ?? '';
 const STORAGE_KEY = 'chatHistory';
 const SESSIONS_KEY = 'chatSessionsV2';
 const MAX_SESSIONS = 5;
+const EMPTY_MESSAGES = [];
 
 // 演示模式：答案正文与引用原文按数据版权脱敏，仅保留界面结构（VITE_DEMO_MASK=1 或 URL 带 ?demo=1）
 const DEMO_MASK = import.meta.env.VITE_DEMO_MASK === '1'
@@ -174,6 +176,25 @@ const saveSessions = (sessions) => {
 };
 
 
+const makeMessagePair = (question) => {
+  const ts = Date.now();
+  const userMsg = { id: `u-${ts}`, role: 'user', content: question, ts };
+  const aiMsg = {
+    role: 'assistant',
+    content: '',
+    image: [],
+    references: [],
+    chart_json: null,
+    cache_hit: false,
+    cache_layer: null,
+    route: null,
+    id: `a-${ts}`,
+    ts,
+    isStreaming: true,
+  };
+  return [userMsg, aiMsg];
+};
+
 function App() {
   const [sessions, setSessions] = useState(loadSessions);
   const [activeId, setActiveId] = useState(null);
@@ -186,12 +207,13 @@ function App() {
   const [previewImage, setPreviewImage] = useState(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [sessionHint, setSessionHint] = useState(false);
+  const [mobileSessionsOpen, setMobileSessionsOpen] = useState(false);
   const messagesEndRef = useRef(null);
   const taRef = useRef(null);
   const abortRef = useRef(null);
 
   const activeSession = sessions.find(s => s.id === activeId) || sessions[0] || null;
-  const messages = activeSession?.messages || [];
+  const messages = activeSession?.messages || EMPTY_MESSAGES;
 
   // 会话级更新工具：消息只存在于当前会话（列表为唯一数据源）
   const patchActiveMessages = (fn) => {
@@ -210,9 +232,10 @@ function App() {
     const check = async () => {
       try {
         const res = await fetch(`${API_URL}/health`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         if (!cancelled) setHealth({ status: 'ok', collection: data.collection || '' });
-      } catch (e) {
+      } catch {
         if (!cancelled) setHealth({ status: 'down', collection: '' });
       }
     };
@@ -249,7 +272,7 @@ function App() {
         try {
           await navigator.clipboard.writeText(text);
           ok = true;
-        } catch (e) {
+        } catch {
           ok = false;
         }
       }
@@ -286,6 +309,7 @@ function App() {
     const s = makeSession();
     setSessions(prev => [...prev, s]);
     setActiveId(s.id);
+    setMobileSessionsOpen(false);
     setInput('');
     setStage(null);
   };
@@ -308,21 +332,8 @@ function App() {
     const question = (textOverride ?? input).trim();
     if (!question || isLoading) return;
 
-    const userMsg = { id: `u-${Date.now()}`, role: 'user', content: question, ts: Date.now() };
-    const aiMsgId = `a-${Date.now()}`;
-    const aiMsg = {
-      role: 'assistant',
-      content: '',
-      image: [],
-      references: [],
-      chart_json: null,
-      cache_hit: false,
-      cache_layer: null,
-      route: null,
-      id: aiMsgId,
-      ts: Date.now(),
-      isStreaming: true,
-    };
+    const [userMsg, aiMsg] = makeMessagePair(question);
+    const aiMsgId = aiMsg.id;
     appendMessages(userMsg, aiMsg);
     // 会话标题取首问
     if (activeSession && activeSession.title === '新对话') {
@@ -411,7 +422,7 @@ function App() {
               setStage(null);
               updateMessage(aiMsgId, { content: `❌ ${parsed.message || '生成出错'}`, isStreaming: false, error: true });
             }
-          } catch (e) {
+          } catch {
             // 忽略解析错误
           }
         }
@@ -451,12 +462,17 @@ function App() {
   };
 
   const clearHistory = () => {
+    if (isLoading) return;
     if (!confirmClear) {
       setConfirmClear(true);
       setTimeout(() => setConfirmClear(false), 2500);
       return;
     }
-    patchActiveMessages(() => []);
+    setSessions(prev => prev.map(session => session.id === activeSession?.id
+      ? { ...session, title: '新对话', userId: makeSession().userId, messages: [] }
+      : session));
+    setInput('');
+    setStage(null);
     setConfirmClear(false);
   };
 
@@ -484,6 +500,11 @@ function App() {
     // 演示模式只展示第一条引用的完整格式框架，其余折成省略号（保留真实条数）
     const refs = DEMO_MASK ? msg.references.slice(0, 1) : msg.references;
     const hiddenRefs = msg.references.length - refs.length;
+    const { used, other } = splitReferenceEntries(msg.content, refs);
+    const groups = [
+      { label: '答案明确引用', entries: used, expanded: false },
+      { label: '其他检索材料', entries: other, expanded: false },
+    ].filter(group => group.entries.length > 0);
 
     // 高亮命中数字在原文上下文中的位置（展示前清洗 LaTeX 排版残留）
     const renderHitContext = (h) => {
@@ -500,36 +521,57 @@ function App() {
     };
     return (
       <div className="mt-3 space-y-1.5">
-        <div className="font-medium text-gray-600 text-sm">📚 参考来源（{msg.references.length}）</div>
-        {refs.map((ref, idx) => {
+        <div className="font-medium text-gray-600 text-sm">📚 证据与检索材料（{msg.references.length}）</div>
+        {groups.map(group => (
+          <details key={group.label} open={group.expanded} className="space-y-1.5">
+            <summary className="text-xs text-gray-600 cursor-pointer select-none">
+              {group.label}（{group.entries.length}）
+            </summary>
+            {group.entries.map(({ reference: ref, index: idx }) => {
           const citation = ref.citation;
           const unhit = citation?.unhit || [];
           return (
-            <div key={idx} className="border border-gray-200 rounded-lg p-2 bg-gray-50/60">
+            <div key={idx} id={referenceAnchor(msg.id, idx)} tabIndex={-1} className="border border-gray-200 rounded-lg p-2 bg-gray-50/60 focus:ring-2 focus:ring-blue-300">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-gray-700 text-xs font-medium truncate" title={DEMO_MASK ? '' : (citation?.located || ref.paper_path || '')}>
                   {idx + 1}. {mask(basename(ref.paper_path) || '未知来源', MASK_REF_NAME)}
                 </span>
                 <CitationBadge citation={citation} claims={ref.claims} />
               </div>
+              {ref.evidence_id && !DEMO_MASK && (
+                <details className="text-[10px] text-gray-400 mt-1 break-all">
+                  <summary className="cursor-pointer">内部溯源编号</summary>
+                  {ref.evidence_id}
+                </details>
+              )}
               {ref.paper_image && ref.chunk_type !== 'table' && (
                 <div className="text-[11px] text-gray-400 truncate mt-1">📊 {mask(basename(ref.paper_image), MASK_REF_IMAGE)}</div>
               )}
               {ref.chunk_type === 'table' && ref.markdown && (
-                <div className="mt-1.5 rounded border border-gray-200 bg-white/80 overflow-auto max-h-64 p-1.5">
-                  <div className="text-[10px] text-gray-400 mb-1">
+                <details className="mt-1.5 rounded border border-gray-200 bg-white/80 overflow-auto max-h-64 p-1.5">
+                  <summary className="text-[10px] text-gray-400 mb-1 cursor-pointer">
                     表格结构化内容{ref.markdown_truncated ? '（已截断）' : ''}
-                  </div>
+                  </summary>
                   <div className="prose prose-xs max-w-none text-[11px] [&_table]:text-[11px] [&_th]:px-1.5 [&_td]:px-1.5 [&_th]:py-0.5 [&_td]:py-0.5">
                     <Markdown remarkPlugins={[remarkGfm]}>{mask(ref.markdown, MASK_REF_TEXT)}</Markdown>
                   </div>
-                </div>
+                </details>
+              )}
+              {ref.parent_markdown && (
+                <details className="mt-1">
+                  <summary className="text-[11px] text-gray-500 cursor-pointer select-none">
+                    展开原表（扩展核查材料）
+                  </summary>
+                  <div className="prose prose-xs max-w-none text-[11px] overflow-auto max-h-64">
+                    <Markdown remarkPlugins={[remarkGfm]}>{mask(ref.parent_markdown, MASK_REF_TEXT)}</Markdown>
+                  </div>
+                </details>
               )}
               {citation && citation.nums > 0 && (
                 citation.num_hit === citation.nums ? (
                   <div className="text-[11px] text-gray-400 mt-1">✓ {citation.nums} 个数字已与研报原文核对</div>
                 ) : (
-                  <details className="mt-1" open={citation.num_hit / citation.nums > 0.5}>
+                  <details className="mt-1">
                     <summary className="text-[11px] text-orange-600 cursor-pointer select-none">
                       数字核验明细（{unhit.length} 个未命中）
                     </summary>
@@ -544,9 +586,9 @@ function App() {
                 )
               )}
               {ref.claims && ref.claims.length > 0 && (
-                <details className="mt-1" open>
+                <details className="mt-1">
                   <summary className="text-[11px] text-gray-400 cursor-pointer hover:text-gray-600 select-none">
-                    本引用支撑的断言（{ref.claims.length}）
+                    数字断言定位（{ref.claims.length}）
                   </summary>
                   <div className="text-[11px] text-gray-500 mt-1 space-y-1.5 bg-white/70 rounded p-1.5 max-h-40 overflow-y-auto">
                     {ref.claims.slice(0, 5).map((c, i) => (
@@ -617,7 +659,9 @@ function App() {
               )}
             </div>
           );
-        })}
+            })}
+          </details>
+        ))}
         {hiddenRefs > 0 && (
           <div className="text-center text-xs text-gray-400 py-1 select-none">
             ⋯ 其余 {hiddenRefs} 条已省略 ⋯
@@ -659,8 +703,16 @@ function App() {
         ) : (
           <div className="prose prose-sm max-w-none">
             <Markdown
-              remarkPlugins={[remarkGfm]}
+              remarkPlugins={[remarkGfm, [remarkEvidenceCitations, { references: msg.references || [], scope: msg.id }]]}
               rehypePlugins={[rehypeHighlight]}
+              components={{
+                a: ({ href, children, title }) => (
+                  <a href={href} title={title} onClick={event => {
+                    const prefix = `#${referenceAnchor(msg.id, 0).replace(/1$/, '')}`;
+                    if (href?.startsWith(prefix) && revealReference(href.slice(1))) event.preventDefault();
+                  }}>{children}</a>
+                ),
+              }}
             >
               {msg.content}
             </Markdown>
@@ -670,6 +722,12 @@ function App() {
         {renderImages(msg)}
         {msg.chart_json ? <ChartView option={msg.chart_json} /> : null}
         {renderReferences(msg)}
+        {!DEMO_MASK && msg.content && (
+          <details className="mt-2 text-xs text-gray-400">
+            <summary className="cursor-pointer">原始回答与内部引用编号</summary>
+            <pre className="whitespace-pre-wrap break-words">{msg.content}</pre>
+          </details>
+        )}
         {msg.refsMissing && (
           <div className="mt-2 text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2 py-1">
             ⚠️ 本次未收到引用数据（流式事件可能被截断），刷新页面重试即可
@@ -698,32 +756,51 @@ function App() {
   const healthDot = health.status === 'ok' ? 'bg-green-500' : health.status === 'down' ? 'bg-red-500' : 'bg-gray-400 animate-pulse';
 
   return (
-    <div className="app-bg flex h-screen">
+    <div className="app-bg flex h-[100dvh] overflow-hidden">
       {/* 会话侧边栏（最多 5 个，独立 user_id 隔离后端记忆） */}
-      <aside className="w-60 shrink-0 border-r border-gray-200/70 bg-white/70 backdrop-blur flex flex-col">
-        <div className="p-3 border-b border-gray-200/60 flex items-center justify-between gap-2">
-          <span className="text-sm font-semibold text-gray-700">会话</span>
+      {mobileSessionsOpen && (
+        <button
+          aria-label="关闭会话菜单"
+          className="fixed inset-0 z-30 bg-slate-950/25 backdrop-blur-[1px] md:hidden"
+          onClick={() => setMobileSessionsOpen(false)}
+        />
+      )}
+      <aside className={`sidebar-panel fixed inset-y-0 left-0 z-40 flex w-[286px] shrink-0 flex-col border-r backdrop-blur-xl transition-transform duration-200 md:relative md:z-auto md:w-[252px] md:translate-x-0 ${mobileSessionsOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'}`}>
+        <div className="flex items-center justify-between gap-2 border-b border-slate-100 px-5 py-[19px]">
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-blue-700 text-sm font-semibold text-white shadow-sm">数</div>
+            <div>
+              <div className="text-[13px] font-semibold tracking-wide text-slate-800">研报问数</div>
+              <div className="mt-0.5 text-[10px] text-slate-400">本地分析工作区</div>
+            </div>
+          </div>
+          <button onClick={() => setMobileSessionsOpen(false)} aria-label="关闭会话菜单" className="grid h-9 w-9 place-items-center rounded-lg text-slate-400 hover:bg-slate-100 md:hidden">✕</button>
+        </div>
+        <div className="px-4 pb-3 pt-5">
+          <div className="mb-2 px-2 text-[10px] font-semibold uppercase tracking-[.16em] text-slate-400">工作区</div>
           <button
             onClick={newSession}
             disabled={isLoading}
-            className="px-2 py-1 rounded-lg text-xs bg-blue-500 hover:bg-blue-600 text-white shadow-sm disabled:opacity-50"
+            className="flex w-full items-center justify-center gap-2 rounded-xl border border-blue-700 bg-blue-700 px-3 py-2.5 text-xs font-medium text-white shadow-sm transition hover:bg-blue-800 disabled:opacity-50"
             title="新建会话（最多 5 个）"
           >
-            ＋ 新对话
+            <span className="text-base leading-none">＋</span> 新对话
           </button>
         </div>
-        <div className="flex-1 overflow-y-auto p-2 space-y-1">
+        <div className="flex-1 space-y-1 overflow-y-auto px-3 py-2">
+          <div className="mb-2 px-2 text-[10px] font-semibold uppercase tracking-[.16em] text-slate-400">最近对话</div>
           {sessions.map(s => (
             <div
               key={s.id}
-              onClick={() => { setActiveId(s.id); setStage(null); }}
-              className={`group flex items-center gap-1 rounded-lg px-2 py-1.5 cursor-pointer ${s.id === (activeSession?.id) ? 'bg-blue-50 text-blue-700' : 'text-gray-600 hover:bg-gray-100'} ${isLoading ? 'pointer-events-none opacity-60' : ''}`}
+              onClick={() => { setActiveId(s.id); setStage(null); setMobileSessionsOpen(false); }}
+              className={`group flex cursor-pointer items-center gap-2 rounded-xl px-3 py-3 transition ${s.id === (activeSession?.id) ? 'bg-blue-50 text-blue-800 ring-1 ring-blue-100' : 'text-slate-600 hover:bg-slate-50'} ${isLoading ? 'pointer-events-none opacity-60' : ''}`}
               title={`${s.messages.length} 条消息`}
             >
-              <span className="flex-1 truncate text-xs">💬 {s.title}</span>
+              <span className="grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-white text-xs text-slate-400 shadow-sm">↗</span>
+              <span className="flex-1 truncate text-xs">{s.title}</span>
               <button
                 onClick={(e) => { e.stopPropagation(); deleteSession(s.id); }}
-                className="opacity-0 group-hover:opacity-100 text-gray-400 hover:text-red-500 text-xs px-1"
+                className="rounded px-1 text-xs text-slate-400 opacity-0 hover:text-red-500 group-hover:opacity-100"
                 title="删除会话"
               >
                 ✕
@@ -731,35 +808,38 @@ function App() {
             </div>
           ))}
         </div>
-        <div className="p-2 text-[10px] text-gray-400 border-t border-gray-200/60">
-          {sessions.length}/{MAX_SESSIONS} 个会话
-          {sessionHint && <span className="text-orange-500"> · 最多 {MAX_SESSIONS} 个</span>}
+        <div className="border-t border-slate-100 p-4 text-[10px] text-slate-400">
+          <div className="flex items-center justify-between"><span>会话空间</span><span>{sessions.length}/{MAX_SESSIONS}</span></div>
+          {sessionHint && <div className="mt-1 text-orange-500">已达到会话上限</div>}
         </div>
       </aside>
 
-      <div className="flex flex-col flex-1 min-w-0 max-w-4xl mx-auto w-full px-4">
+      <main className="chat-column mx-auto flex min-w-0 flex-1 flex-col px-0 md:px-7">
         {/* 头部 */}
-        <header className="flex items-center justify-between py-3 border-b border-gray-200/70 gap-3 shrink-0">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-blue-500 to-indigo-500 flex items-center justify-center text-lg shadow-sm shrink-0">📊</div>
+        <header className="flex shrink-0 items-center justify-between gap-3 border-b border-slate-200/70 px-4 py-3 md:px-0 md:py-[18px]">
+          <div className="flex min-w-0 items-center gap-3">
+            <button onClick={() => setMobileSessionsOpen(true)} aria-label="打开会话菜单" className="grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-slate-200 bg-white text-slate-600 shadow-sm md:hidden">
+              <span className="text-lg leading-none">☰</span>
+            </button>
             <div className="min-w-0">
-              <h1 className="text-lg font-bold text-gray-800 leading-tight">智能问数助手</h1>
-              <div className="flex items-center gap-1.5 text-xs text-gray-500" title={health.collection ? `向量集合: ${health.collection}` : ''}>
+              <h1 className="text-[15px] font-semibold leading-tight tracking-wide text-slate-800">智能问数助手</h1>
+              <div className="mt-1 flex items-center gap-1.5 text-[11px] text-slate-500" title={health.collection ? `向量集合: ${health.collection}` : ''}>
                 <span className={`inline-block w-1.5 h-1.5 rounded-full ${healthDot}`} />
-                {health.status === 'ok' ? '后端在线' : health.status === 'down' ? '后端离线' : '连接中…'}
+                {health.status === 'ok' ? '后端在线' : health.status === 'down' ? '后端离线' : '正在连接服务…'}
               </div>
             </div>
           </div>
           <div className="flex items-center gap-2">
             {DEMO_MASK && (
-              <span className="px-2 py-0.5 rounded-md text-xs border border-amber-300 bg-amber-50 text-amber-700 whitespace-nowrap" title="演示模式：答案与引用内容已按数据版权脱敏，界面结构保持真实">
-                🔒 演示模式 · 内容已脱敏
+              <span className="whitespace-nowrap rounded-lg border border-amber-200 bg-amber-50 px-2 py-1 text-[10px] text-amber-700" title="演示模式：答案与引用内容已按数据版权脱敏，界面结构保持真实">
+                演示模式 · 回答已隐藏
               </span>
             )}
             <button
               onClick={clearHistory}
-              className={`px-2.5 py-1.5 rounded-lg text-xs border transition-colors ${
-                confirmClear ? 'bg-red-500 text-white border-red-500' : 'text-gray-500 border-gray-300 hover:bg-gray-100'
+              disabled={isLoading}
+              className={`rounded-lg border px-3 py-2 text-[11px] transition-colors ${
+                confirmClear ? 'border-red-500 bg-red-500 text-white' : 'border-slate-200 bg-white text-slate-500 hover:bg-slate-50'
               }`}
               title="清空当前会话"
             >
@@ -769,49 +849,53 @@ function App() {
         </header>
 
         {/* 模式说明条 */}
-        <div className="flex items-center justify-between pt-2 text-xs text-gray-400 shrink-0">
-          <span className={`px-2 py-0.5 rounded-md ${currentMode.badge}`}>{currentMode.label}：{currentMode.desc}</span>
-          {messages.length > 0 && <span>共 {messages.length} 条消息</span>}
+        <div className="flex shrink-0 items-center justify-between px-4 pt-3 text-xs text-slate-400 md:px-0">
+          <span className={`rounded-lg px-2.5 py-1 font-medium ${currentMode.badge}`}>{currentMode.label}</span>
+          {messages.length > 0 && <span>{Math.ceil(messages.length / 2)} 轮对话</span>}
         </div>
-        <div className="text-[11px] text-gray-400 pt-1 shrink-0">💡 Agent 分析：既能查研报观点，也能查财务数字并出图表。</div>
 
         {/* 消息列表 */}
-        <div className="flex-1 overflow-y-auto py-4 space-y-4">
+        <div className="messages-scroll flex-1 space-y-5 overflow-y-auto px-4 py-5 md:px-1 md:py-7">
           {messages.length === 0 && (
-            <div className="flex flex-col items-center justify-center h-full text-center px-4">
-              <div className="text-6xl mb-4">💬</div>
-              <p className="text-gray-500 text-base">你好，我是智能问数助手</p>
-              <p className="text-sm text-gray-400 mt-1 mb-6">{currentMode.label}模式 · {currentMode.desc}</p>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 w-full max-w-lg">
+            <div className="flex h-full min-h-[420px] flex-col items-center justify-center px-3 pb-8 text-center">
+              <div className="mb-6 grid h-14 w-14 place-items-center rounded-2xl border border-blue-100 bg-white text-xl font-semibold text-blue-700 shadow-[0_8px_28px_rgba(37,83,153,.09)]">数</div>
+              <div className="text-[10px] font-semibold uppercase tracking-[.22em] text-blue-700">Research intelligence</div>
+              <p className="mt-3 text-2xl font-semibold tracking-tight text-slate-800 md:text-[28px]">让研报数据，清晰可查</p>
+              <p className="mt-2 max-w-md text-sm leading-6 text-slate-500">用自然语言查询财务数据、对比业务指标，并查看答案对应的研报证据。</p>
+              <div className="mt-8 grid w-full max-w-[650px] grid-cols-1 gap-3 text-left sm:grid-cols-2">
                 {(SUGGESTIONS[mode] || []).map((s, idx) => (
                   <button
                     key={idx}
                     onClick={() => sendMessage(s.q)}
                     disabled={isLoading}
-                    className="text-left px-3 py-2.5 rounded-xl border border-gray-200 bg-white/80 hover:border-blue-300 hover:shadow-sm transition-all text-sm text-gray-600 flex items-center gap-2 disabled:opacity-50"
+                    className="group flex min-h-[76px] items-center gap-3 rounded-2xl border border-slate-200/90 bg-white/80 px-4 py-3 text-left text-sm text-slate-600 shadow-[0_3px_12px_rgba(25,43,75,.025)] transition hover:-translate-y-0.5 hover:border-blue-200 hover:bg-white hover:shadow-md disabled:opacity-50"
                   >
-                    <span>{s.icon}</span>
-                    <span className="truncate">{s.q}</span>
+                    <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-slate-50 text-base group-hover:bg-blue-50">{s.icon}</span>
+                    <span className="leading-5">{s.q}</span>
+                    <span className="ml-auto text-slate-300 group-hover:text-blue-500">↗</span>
                   </button>
                 ))}
+              </div>
+              <div className="mt-7 flex flex-wrap justify-center gap-x-5 gap-y-2 text-[10px] text-slate-400">
+                <span>⌕ 研报检索</span><span>▤ 财务数据</span><span>↗ 来源可追溯</span>
               </div>
             </div>
           )}
 
           {messages.map((msg, idx) => (
             <div key={msg.id || idx} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
-              <div className={`flex gap-2 max-w-[82%] ${msg.role === 'user' ? 'flex-row-reverse' : ''}`}>
+              <div className={`message-row flex max-w-[88%] gap-3 ${msg.role === 'user' ? 'flex-row-reverse' : ''}`}>
                 {/* 头像 */}
-                <div className={`w-8 h-8 rounded-full flex items-center justify-center text-sm shrink-0 mt-1 ${
-                  msg.role === 'user' ? 'bg-blue-100' : 'bg-indigo-100'
+                <div className={`mt-1 grid h-8 w-8 shrink-0 place-items-center rounded-xl text-[11px] font-semibold ${
+                  msg.role === 'user' ? 'bg-blue-100 text-blue-800' : 'border border-slate-200 bg-white text-slate-600 shadow-sm'
                 }`}>
-                  {msg.role === 'user' ? '🧑‍💻' : '🤖'}
+                  {msg.role === 'user' ? '我' : '数'}
                 </div>
                 <div className="min-w-0">
-                  <div className={`rounded-2xl px-4 py-3 ${
+                  <div className={`rounded-2xl px-4 py-3 md:px-5 md:py-4 ${
                     msg.role === 'user'
-                      ? 'bg-blue-500 text-white'
-                      : 'bg-white border border-gray-200 shadow-sm text-gray-800'
+                      ? 'message-user text-white'
+                      : 'message-answer border bg-white text-slate-800'
                   }`}>
                     {renderMessage(msg)}
                   </div>
@@ -851,21 +935,21 @@ function App() {
         </div>
 
         {/* 输入区 */}
-        <div className="border-t border-gray-200/70 pt-3 pb-3 shrink-0">
-          <div className="flex gap-3 items-end">
+        <div className="composer-area shrink-0 border-t border-slate-200/70 px-4 pb-4 pt-3 md:px-0">
+          <div className="composer-shell flex items-end gap-2 rounded-2xl p-2">
             <textarea
               ref={taRef}
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder={currentMode.placeholder || '输入问题...（Enter发送，Shift+Enter换行）'}
-              className="flex-1 resize-none rounded-xl border border-gray-300 px-4 py-2.5 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-sm"
+              placeholder="输入财务或研报问题…"
+              className="max-h-40 min-h-10 flex-1 resize-none bg-transparent px-3 py-2.5 text-sm leading-5 text-slate-700 placeholder:text-slate-400 focus:outline-none"
               rows={1}
             />
             {isLoading ? (
               <button
                 onClick={stopGeneration}
-                className="px-6 py-2.5 rounded-xl font-medium bg-red-500 hover:bg-red-600 text-white text-sm shrink-0"
+                className="shrink-0 rounded-xl bg-red-500 px-4 py-2.5 text-xs font-medium text-white hover:bg-red-600"
               >
                 ⏹ 停止
               </button>
@@ -873,23 +957,23 @@ function App() {
               <button
                 onClick={() => sendMessage()}
                 disabled={!input.trim()}
-                className={`px-6 py-2.5 rounded-xl font-medium text-sm shrink-0 transition-colors ${
+                className={`shrink-0 rounded-xl px-4 py-2.5 text-xs font-medium transition-colors ${
                   !input.trim()
-                    ? 'bg-gray-200 text-gray-400 cursor-not-allowed'
-                    : 'bg-blue-500 hover:bg-blue-600 text-white shadow-sm'
+                    ? 'cursor-not-allowed bg-slate-100 text-slate-400'
+                    : 'bg-blue-700 text-white shadow-sm hover:bg-blue-800'
                 }`}
               >
                 发送
               </button>
             )}
           </div>
-          <div className="text-[11px] text-gray-400 mt-1.5 px-1">
+          <div className="mt-2 px-1 text-center text-[10px] text-slate-400">
             {isLoading
               ? ((stage ? (STAGE_COPY[stage] || '正在处理…') : '正在生成') + '，点击「停止」可中断…')
               : (currentMode.label + '：' + currentMode.desc)}
           </div>
         </div>
-      </div>
+      </main>
 
       {/* 图片预览弹窗 */}
       {previewImage && (

@@ -8,10 +8,13 @@ Agent 规划器 - 负责多工具调用和任务规划
 import json
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from typing import Any, Callable, List, Dict, Optional
 
 from tools.tools_registry import get_agent_tools
 from prompts.agent import AGENT_SYSTEM_PROMPT
+from agents.tool_payload import model_tool_messages
+from agents.final_sources import finalize_single_agent_result
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +49,7 @@ def _load_schema(config) -> tuple:
         logger.info("SQL 守卫：MySQL schema 已加载（%d 张表）", len(schema))
         return schema, conn
     except Exception as exc:  # noqa: BLE001
-        logger.warning("SQL 守卫：MySQL schema 加载失败，跳过校验重试: %s", exc)
+        logger.warning("SQL 守卫：MySQL schema 加载失败，跳过校验重试（error_type=%s）", type(exc).__name__)
         _schema_cache, _schema_conn = None, None
         return None, None
 
@@ -134,9 +137,10 @@ class AgentPlanner:
                 on_stage("thinking")
             response = self.client.chat.completions.create(
                 model=self.config.LLM_MODEL,
-                messages=messages,
+                messages=model_tool_messages(messages, self.config),
                 tools=tools,
                 tool_choice="auto",
+                max_tokens=self.config.MAX_TOKENS,
                 # qwen3.5-plus 推理模型：统一关闭思考避免耗尽 max_tokens（RAGConfig.AGENT_ENABLE_THINKING 可开）
                 extra_body={"enable_thinking": self.config.AGENT_ENABLE_THINKING},
             )
@@ -147,15 +151,10 @@ class AgentPlanner:
                 content = msg.content
                 if on_stage:
                     on_stage("generate")
-                try:
-                    result = json.loads(content)
-                except json.JSONDecodeError:
-                    result = {
-                        "content": content,
-                        "image": [],
-                        "references": [],
-                    }
-                return _merge_chart_json(result, messages)
+                result = finalize_single_agent_result(content, messages[:-1], self.client, self.config)
+                if not getattr(self.config, "AGENT_TOOL_PAYLOAD_COMPACT", False):
+                    result = _merge_chart_json(result, messages)
+                return result
 
             # 路线 1：同一轮多个工具调用并行执行（AGENT_PARALLEL_TOOLS=false 可关）
             def _run_tool(tool_call):
@@ -166,7 +165,7 @@ class AgentPlanner:
                     if on_stage:
                         on_stage("search_reports")
                     if verbose:
-                        print(f"[Agent] 执行 search_reports，查询 {args['query']}")
+                        print(f"[Agent] 执行 search_reports（query_chars={len(args['query'])}）")
                     result_dict = (
                         self.rag.query(args["query"], verbose=False, stream_callback=on_chunk)
                         if on_chunk is not None
@@ -177,7 +176,7 @@ class AgentPlanner:
                     if on_stage:
                         on_stage("query_financial")
                     if verbose:
-                        print(f"[Agent] 执行 query_financial_and_visualize，查询 {args['query']}")
+                        print(f"[Agent] 执行 query_financial_and_visualize（query_chars={len(args['query'])}）")
                     result = self._call_financial_chatflow(args["query"], user_id=user_id)
                 else:
                     result = f"未知工具: {func_name}"
@@ -190,7 +189,8 @@ class AgentPlanner:
 
             if len(msg.tool_calls) > 1 and getattr(self.config, "AGENT_PARALLEL_TOOLS", True):
                 with ThreadPoolExecutor(max_workers=min(len(msg.tool_calls), 4)) as executor:
-                    tool_messages = list(executor.map(_run_tool, msg.tool_calls))
+                    futures = [executor.submit(copy_context().run, _run_tool, call) for call in msg.tool_calls]
+                    tool_messages = [future.result() for future in futures]
             else:
                 tool_messages = [_run_tool(tc) for tc in msg.tool_calls]
             messages.extend(tool_messages)

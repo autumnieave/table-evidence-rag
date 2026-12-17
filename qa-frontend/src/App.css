@@ -1,32 +1,62 @@
-/* ============ 全局 ============ */
+:root {
+  font-family: Inter, "PingFang SC", "Microsoft YaHei", sans-serif;
+  color: #172033;
+  background: #f5f7fb;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+
 * {
   scrollbar-width: thin;
   scrollbar-color: #cbd5e1 transparent;
 }
 
-*::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
-}
+*::-webkit-scrollbar { width: 7px; height: 7px; }
+*::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 99px; }
+*::-webkit-scrollbar-track { background: transparent; }
 
-*::-webkit-scrollbar-thumb {
-  background: #cbd5e1;
-  border-radius: 8px;
-}
-
-*::-webkit-scrollbar-thumb:hover {
-  background: #94a3b8;
-}
-
-*::-webkit-scrollbar-track {
-  background: transparent;
-}
+body { min-width: 320px; min-height: 100vh; margin: 0; }
+button, textarea { font: inherit; }
+button { -webkit-tap-highlight-color: transparent; }
 
 .app-bg {
-  background: linear-gradient(180deg, #f8fafc 0%, #eef2f7 100%);
+  background:
+    radial-gradient(ellipse at 48% -28%, rgba(219, 234, 254, .52), transparent 48%),
+    #f5f7fb;
 }
 
-/* ============ Markdown 内容 ============ */
+.sidebar-panel {
+  background: rgba(255, 255, 255, .86);
+  border-color: #e6eaf1;
+  box-shadow: 12px 0 40px rgba(28, 43, 72, .025);
+}
+
+.chat-column {
+  width: min(100%, 920px);
+}
+
+.messages-scroll {
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+}
+
+.message-answer {
+  border-color: #e8ecf2;
+  box-shadow: 0 5px 22px rgba(24, 39, 75, .045);
+}
+
+.message-user {
+  background: #244d9a;
+  box-shadow: 0 4px 12px rgba(36, 77, 154, .14);
+}
+
+.composer-shell {
+  border: 1px solid #dfe5ee;
+  background: rgba(255, 255, 255, .96);
+  box-shadow: 0 10px 30px rgba(26, 39, 68, .07);
+}
+
 .prose table {
   display: block;
   max-width: 100%;
@@ -34,17 +64,8 @@
   white-space: nowrap;
 }
 
-.prose pre {
-  max-width: 100%;
-  overflow-x: auto;
-  border-radius: 8px;
-}
-
-.prose img {
-  max-width: 100%;
-  border-radius: 8px;
-}
-
+.prose pre { max-width: 100%; overflow-x: auto; border-radius: 8px; }
+.prose img { max-width: 100%; border-radius: 8px; }
 .prose blockquote {
   border-left: 3px solid #93c5fd;
   background: #f8fafc;
@@ -53,24 +74,11 @@
   color: #475569;
 }
 
-/* 引用展开区域的细节样式 */
-details summary {
-  list-style: none;
-}
+details summary { list-style: none; }
+details summary::-webkit-details-marker { display: none; }
+details summary::before { content: '▸ '; color: #94a3b8; }
+details[open] summary::before { content: '▾ '; }
 
-details summary::-webkit-details-marker {
-  display: none;
-}
-
-details summary::before {
-  content: '▸ ';
-}
-
-details[open] summary::before {
-  content: '▾ ';
-}
-
-/* ============ 打字指示动画 ============ */
 .typing-dot {
   width: 6px;
   height: 6px;
@@ -79,12 +87,18 @@ details[open] summary::before {
 }
 
 @keyframes typing-bounce {
-  0%, 60%, 100% {
-    transform: translateY(0);
-    opacity: 0.4;
-  }
-  30% {
-    transform: translateY(-4px);
-    opacity: 1;
-  }
+  0%, 60%, 100% { transform: translateY(0); opacity: .4; }
+  30% { transform: translateY(-4px); opacity: 1; }
+}
+
+@media (max-width: 767px) {
+  .chat-column { width: 100%; }
+  .messages-scroll { padding-inline: 14px; }
+  .message-row { max-width: 100% !important; }
+  .composer-area { padding: 10px 12px max(12px, env(safe-area-inset-bottom)); }
+  .composer-shell { border-radius: 20px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; }
 }

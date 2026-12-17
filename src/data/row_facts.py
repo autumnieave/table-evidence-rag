@@ -15,7 +15,7 @@
   多来源冲突置 ``multi``，单位缺失保留 ``None``。表级回退显式标 ``table_fallback``；
   比率/估值指标（PE/PB/毛利率/ROE…）不继承金额单位。
 - 只对**含数字的值**生成事实；纯文本管线/描述表不生成，避免把整张展示表搬进索引。
-  该边界写入 ``docs/评估报告/行级事实与anchor_cells_20261017.md``。
+  结构化索引和原始表行的区别见 ``docs/modules/01-data.md``。
 """
 from __future__ import annotations
 

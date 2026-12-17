@@ -1,0 +1,83 @@
+{
+  "version": "local-20261208-v1",
+  "default_profile": "reliable",
+  "profile_versions": {
+    "a1_j2": "local-20261216-a1-j2-v1"
+  },
+  "shared": {
+    "LLM_MODEL": "qwen3.5-plus",
+    "EMBEDDING_MODEL": "text-embedding-v2",
+    "RERANK_MODEL": "qwen3-rerank",
+    "TEMPERATURE": 0.7,
+    "MAX_TOKENS": 2048,
+    "MAX_RETRIES": 3,
+    "REQUEST_TIMEOUT": 120,
+    "LLM_TIMEOUT": 300,
+    "QDRANT_HOST": "127.0.0.1",
+    "QDRANT_PORT": 6333,
+    "QDRANT_COLLECTION_NAME": "research_reports_v3_full",
+    "HYBRID_ENABLED": true,
+    "HYBRID_TOPK_VECTOR": 200,
+    "HYBRID_TOPK_BM25": 200,
+    "HYBRID_RRF_K": 60,
+    "HYBRID_VECTOR_FLOOR_RATIO": 0.95,
+    "RETRIEVAL_K": 50,
+    "RERANK_TOP_N": 10,
+    "RERANK_OVERSAMPLE": 2,
+    "RERANK_MAX_PER_FILE": 2,
+    "GENERATOR_CONTEXT_TOP_N": 10,
+    "TABLE_AGG_TOPK": 20,
+    "ENTITY_GATE_ENABLED": true,
+    "ROW_GATE_ENABLED": false,
+    "BOILERPLATE_STRIP_ENABLED": false,
+    "ENTITY_GATE_KEEP_UNKNOWN": true,
+    "ENTITY_GATE_MIN_KEEP": 0,
+    "ENTITY_GATE_VOCAB_ENABLED": true,
+    "QUERY_CACHE_ENABLED": false,
+    "SEMANTIC_CACHE_ENABLED": false,
+    "AGENT_PLANNER_BACKEND": "langgraph",
+    "AGENT_LANGGRAPH_MULTI_AGENT": true,
+    "AGENT_PARALLEL_TOOLS": true,
+    "AGENT_LANGGRAPH_CHECKPOINT": true,
+    "AGENT_LANGGRAPH_CHECKPOINT_BACKEND": "sqlite",
+    "AGENT_MULTI_DIRECT_RESULT": true,
+    "AGENT_ENABLE_THINKING": false,
+    "AGENT_CONTRACT_SHADOW": false,
+    "AGENT_CONTRACT_MAX_FACTS": 100,
+    "AGENT_RELIABILITY_MAX_SOURCE_CHARS": 100000,
+    "SUPERVISOR_MODEL": "qwen-flash",
+    "AGGREGATOR_MODEL": "qwen-flash",
+    "TABLE_EVIDENCE_REPAIR_ENABLED": true,
+    "EVIDENCE_SELECTION_ENABLED": true,
+    "EVIDENCE_MIN_RERANK_SCORE": null,
+    "MULTI_STAGE_RETRIEVAL_ENABLED": false,
+    "ADAPTIVE_EVIDENCE_ENABLED": false,
+    "MEMORY_BACKEND": "sqlite",
+    "API_RATE_LIMIT_BACKEND": "memory",
+    "SSE_RESUME_BACKEND": "memory"
+  },
+  "profiles": {
+    "reliable": {
+      "AGENT_RELIABILITY_ENABLED": true
+    },
+    "baseline": {
+      "AGENT_RELIABILITY_ENABLED": false
+    },
+    "a1_j2": {
+      "AGENT_PLANNER_BACKEND": "langgraph",
+      "AGENT_LANGGRAPH_MULTI_AGENT": false,
+      "AGENT_PARALLEL_TOOLS": false,
+      "AGENT_RELIABILITY_ENABLED": false,
+      "AGENT_TOOL_PAYLOAD_COMPACT": true,
+      "AGENT_TOOL_PAYLOAD_MAX_CHARS": 48000,
+      "AGENT_TOOL_CONTEXT_MAX_CHARS": 96000,
+      "VECTOR_SEARCH_EXACT": false,
+      "TABLE_RERANK_REPRESENTATION": "current",
+      "TABLE_REQUIRED_FACTS_ENABLED": true,
+      "TABLE_QUERY_ROWS_ENABLED": true,
+      "TABLE_QUERY_ROWS_MAX_ADDED_CHARS": 2000,
+      "TABLE_QUERY_ROWS_TOTAL_ADDED_CHARS": 6000,
+      "TABLE_QUERY_ROWS_MAX_CONTEXT_CHARS": 20000
+    }
+  }
+}

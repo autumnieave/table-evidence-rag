@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """研报表格结构化（数据管道重构 · 第一步）。
 
 问题
@@ -596,8 +596,7 @@ class Table:
     含分节标题（``利润表`` / ``成长能力`` / ``NCCN指南 (Version 3.2025)``）、说明与脚注
     （``备注:评级标准…`` / ``资料来源：Wind``）。下游逐行取数时应跳过，否则会把标题当指标。
 
-    判定见 :func:`_detect_section_rows`；对全库 473 篇 / 2,990 张 HTML 表做过源 HTML 客观校验
-    （precision 98.5% / recall 99.8%，口径与残差见 ``docs/评估报告/数据管道重构方案_20261016.md``）。
+    判定见 :func:`_detect_section_rows`，分组和表头的作用见 ``docs/modules/01-data.md``。
     """
     sub_header_rows: List[int] = field(default_factory=list)
     """**次级表头行**在 ``rows`` 中的下标：① 整行逐格等于表头行（跨子表重复表头）；

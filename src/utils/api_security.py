@@ -153,9 +153,9 @@ class RedisSlidingWindowRateLimiter:
             retry_after = float(raw[1]) / 1000.0
             return allowed, (0.0 if allowed else round(max(0.0, retry_after), 3))
         except Exception as exc:  # noqa: BLE001
-            logger.warning("rate_limit_redis_failed fallback=memory error=%s", exc)
+            logger.warning("rate_limit_redis_failed fallback=memory error_type=%s", type(exc).__name__)
             self.degraded = True
-            self.last_error = str(exc)
+            self.last_error = type(exc).__name__
             return self._fallback.allow(key, now)
 
     def reset(self, key: Optional[str] = None) -> None:
@@ -171,7 +171,7 @@ class RedisSlidingWindowRateLimiter:
             else:
                 self._redis.delete(self._key(key))
         except Exception as exc:  # noqa: BLE001
-            logger.warning("rate_limit_redis_reset_failed error=%s", exc)
+            logger.warning("rate_limit_redis_reset_failed error_type=%s", type(exc).__name__)
 
 
 def create_rate_limiter(
@@ -205,5 +205,5 @@ def create_rate_limiter(
                 prefix=prefix,
             )
         except Exception as exc:  # noqa: BLE001
-            logger.warning("rate_limiter_redis_unavailable fallback=memory error=%s", exc)
+            logger.warning("rate_limiter_redis_unavailable fallback=memory error_type=%s", type(exc).__name__)
     return SlidingWindowRateLimiter(limit=limit, window_seconds=window_seconds)

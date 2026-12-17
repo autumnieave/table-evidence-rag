@@ -6,7 +6,7 @@
 - prompts/fallback.py  兜底话术模板（refuse/suggest/human，B-18）
 
 新增 Prompt 一律放本目录；修改 Prompt 文本后请更新 PROMPT_VERSION，
-并在 docs/ARCHITECTURE.md 记录变更。
+并在 src/prompts/registry.json 记录变更。
 """
 from prompts.rag import (
     RAG_PROMPT_TEMPLATE,
@@ -22,7 +22,7 @@ from prompts.pipeline import (
 from prompts.agent import AGENT_SYSTEM_PROMPT
 
 # 模板版本：每次修改 prompts 下任意模板文本时递增/更新
-PROMPT_VERSION = "2026-11-05-v1"  # 2026-11-05：RAG/聚合器新增多口径分句与禁止自算差值约束
+PROMPT_VERSION = "2026-12-16-v1"
 
 __all__ = [
     "PROMPT_VERSION",

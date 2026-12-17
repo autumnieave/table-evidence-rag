@@ -1,0 +1,41 @@
+{
+  "version": "two_report_selected_field_reference_v1",
+  "review_kind": "assistant_original_pdf_check_not_new_human_signoff",
+  "policy": "仅评分侧读取；金额原文为元、数据库目标为万元保留两位；Q3利润与现金流采用1至9月累计，资产采用期末。不是问答中第三季度单季的改口径。",
+  "reference_not_sent_to_model": true,
+  "amount_rounding": "Decimal divide 10000 then ROUND_HALF_UP to 0.01",
+  "reports": [
+    {
+      "report_id": "600129_2025_Q3",
+      "source_sha256": "de08562814f79dcec64e45f72ea23be70b9d0c1f9bd0246946ab6fa5df6e1931",
+      "report_year": 2025,
+      "report_period": "Q3",
+      "flow_basis": "year_to_date_2025_01_to_09",
+      "fields": [
+        {"sheet": "资产负债表", "field": "asset_total_assets", "original_yuan": "14222253668.62", "physical_page_1based": 7, "label": "资产总计"},
+        {"sheet": "利润表", "field": "total_operating_revenue", "original_yuan": "8087736989.07", "physical_page_1based": 8, "label": "营业总收入"},
+        {"sheet": "利润表", "field": "net_profit", "original_yuan": "163704180.97", "physical_page_1based": 9, "label": "净利润，合并口径"},
+        {"sheet": "核心业绩指标表", "field": "total_operating_revenue", "original_yuan": "8087736989.07", "physical_page_1based": 8, "label": "营业总收入，累计列"},
+        {"sheet": "核心业绩指标表", "field": "net_profit_10k_yuan", "original_yuan": "165905306.72", "physical_page_1based": 9, "label": "归属于母公司股东的净利润"},
+        {"sheet": "现金流量表", "field": "operating_cf_net_amount", "original_yuan": "166372623.71", "physical_page_1based": 11, "label": "经营活动产生的现金流量净额"},
+        {"sheet": "现金流量表", "field": "net_cash_flow", "original_yuan": "-155401218.66", "physical_page_1based": 12, "label": "现金及现金等价物净增加额"}
+      ]
+    },
+    {
+      "report_id": "600436_2024_Q1",
+      "source_sha256": "6071ec0cf4b82b3c351076c74f777372e12dccbb7ae9b082676b6e21237f3948",
+      "report_year": 2024,
+      "report_period": "Q1",
+      "flow_basis": "year_to_date_2024_01_to_03_equals_single_quarter",
+      "fields": [
+        {"sheet": "资产负债表", "field": "asset_total_assets", "original_yuan": "18294356745.03", "physical_page_1based": 7, "label": "资产总计"},
+        {"sheet": "利润表", "field": "total_operating_revenue", "original_yuan": "3170691528.78", "physical_page_1based": 9, "label": "营业总收入"},
+        {"sheet": "利润表", "field": "net_profit", "original_yuan": "998779254.49", "physical_page_1based": 9, "label": "净利润，合并口径"},
+        {"sheet": "核心业绩指标表", "field": "total_operating_revenue", "original_yuan": "3170691528.78", "physical_page_1based": 9, "label": "营业总收入"},
+        {"sheet": "核心业绩指标表", "field": "net_profit_10k_yuan", "original_yuan": "974507153.85", "physical_page_1based": 10, "label": "归属于母公司股东的净利润"},
+        {"sheet": "现金流量表", "field": "operating_cf_net_amount", "original_yuan": "531482744.16", "physical_page_1based": 11, "label": "经营活动产生的现金流量净额"},
+        {"sheet": "现金流量表", "field": "net_cash_flow", "original_yuan": "1216006393.43", "physical_page_1based": 12, "label": "现金及现金等价物净增加额"}
+      ]
+    }
+  ]
+}

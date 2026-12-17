@@ -13,8 +13,9 @@ import pickle
 import random
 import logging
 import threading
-import contextvars
+import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from pathlib import Path
 from dataclasses import dataclass, field
@@ -27,19 +28,42 @@ from prompts.pipeline import (
     IMAGE_DETECT_PROMPT_TEMPLATE,
     SUMMARY_PROMPT_TEMPLATE,
 )
+from prompts.rag import VERIFIED_PERCENTAGE_CONTEXT_TEMPLATE
 from pipelines.citation_validator import CitationValidator
 from agents.planner import AgentPlanner
 from chains.rag_chain import LangChainRAGChain
 from filters import QueryFilters, apply_entity_gate, apply_row_gate
+from filters.entity_gate import query_entities
 from memory import ClarifyStatus, ConversationState, MemoryStore, create_memory_store
+from memory.runtime import ConversationOwner, conversation_turn, runtime_for
 from prompts.fallback import build_suggest_missing, log_fallback as _log_fallback
 from tools.claim_evidence_locator import attach_full_text, locate_claims_per_reference
 from tools.tools_registry import get_agent_tools
+from tools.research_scope import report_scope_spec, select_report_scope_hits
+from tools.financial_context import resolve_financial_context
 from core.interfaces import IGenerator, IReranker, IRetriever
-from core.retrievers import BM25Retriever, HandwrittenRetriever, HybridRetriever, LangChainRetriever
-from core.rerankers import RerankerAdapter, apply_file_diversity, file_keys_from_candidates
+from core.index_safety import validate_rebuild_coverage
+from core.retrievers import BM25Retriever, HandwrittenRetriever, HybridRetriever, LangChainRetriever, explicit_report_indices
+from core.rerankers import RerankerAdapter, evidence_filter_reason, select_query_evidence
 from core.generators import GeneratorAdapter
-from core.evidence_context import build_evidence_context
+from core.adaptive_evidence import (
+    AdaptiveEvidenceRetriever, EvidenceBudget, bounded_generation_question, evidence_prompt,
+)
+from core.evidence_context import build_evidence_context, prepare_evidence_hits
+from core.table_point_facts import (
+    build_table_point_result, is_revenue_growth_question, recover_revenue_growth_pair,
+)
+from core.percentage_comparison import build_percentage_comparison, build_weekly_result
+from core.period_percentage import build_period_result
+from core.source_tables import (
+    parse_source_tables, read_unique_source, recover_legacy_parent,
+    recover_period_parent, recover_weekly_parent,
+)
+from core.weekly_evidence import is_weekly_question
+from core.table_evidence import restore_table_evidence
+from core.table_rerank import build_table_rerank_contexts
+from core.table_delivery import project_selected_rows
+from core.period_percentage import is_period_question
 from utils.observability import get_trace
 
 
@@ -87,7 +111,7 @@ def _chat_create_with_retry(client: Any, *, attempts: int = 3, base_sleep: float
             sleep_s = base_sleep * (2 ** (attempt - 1)) + random.uniform(0.0, 0.5)
             logger.warning(
                 "轻量 LLM 调用失败（%s，第 %d/%d 次），%.1fs 后重试: %s",
-                type(exc).__name__, attempt, attempts, sleep_s, str(exc)[:120],
+                type(exc).__name__, attempt, attempts, sleep_s, type(exc).__name__,
             )
             time.sleep(sleep_s)
     raise last_exc  # type: ignore[misc]
@@ -152,7 +176,14 @@ def _table_text_to_markdown(text: str, max_rows: int = 40) -> tuple[str, bool]:
         ]
     else:
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-        if any("|" in ln for ln in lines):
+        markdown_lines = [line for line in lines if line.startswith("|") and line.endswith("|")]
+        if markdown_lines:
+            rows = [
+                [cell.strip().replace("\\|", "|") for cell in re.split(r"(?<!\\)\|", line[1:-1])]
+                for line in markdown_lines
+                if not re.fullmatch(r"\|(?:\s*:?-+:?\s*\|)+", line)
+            ]
+        elif any("|" in ln for ln in lines):
             rows = [[c.strip() for c in ln.split("|")] for ln in lines]
         else:
             # 行级事实形如 ``表头: 值; 表头2: 值2``。只有「键非纯数字、值非空」时才
@@ -204,7 +235,7 @@ def _table_text_to_markdown(text: str, max_rows: int = 40) -> tuple[str, bool]:
     return "\n".join(out), truncated
 
 
-class RAGPipeline:
+class RAGPipeline(ConversationOwner):
     """
     RAG完整流程编排类
 
@@ -250,7 +281,7 @@ class RAGPipeline:
         self.generator: IGenerator = GeneratorAdapter(self.llm_generator)
         self.citation_validator: Optional[CitationValidator] = None  # 引用核验器（L1），惰性初始化
 
-        self._table_agg_cache: Dict[str, Dict[str, str]] = {}  # parent_id -> {text, paper_path}（查询时缓存，降低重复耗时）
+        self._table_agg_cache: Dict[Tuple[Any, str, str], Dict[str, str]] = {}
         self._img_title_cache: Dict[str, str] = {}  # text-hash -> 图片标题（避免重复 LLM 调用）
         self._img_title_lock = threading.Lock()
 
@@ -266,7 +297,7 @@ class RAGPipeline:
                 )
                 logger.info("查询缓存已启用（db=%s, ttl=%ss）", config.QUERY_CACHE_DB, config.QUERY_CACHE_TTL)
             except Exception as exc:  # noqa: BLE001
-                logger.warning("查询缓存初始化失败（降级为不缓存）: %s", exc)
+                logger.warning("查询缓存初始化失败（降级为不缓存，error_type=%s）", type(exc).__name__)
                 self.query_cache = None
         self._conversation_lock = threading.Lock()  # 保护 conversation_state（Agent 并行写 sql 等）
     
@@ -427,20 +458,48 @@ class RAGPipeline:
             try:
                 vocab = set(self.qdrant_client.distinct_stock_names())
             except Exception as exc:  # noqa: BLE001
-                logger.warning("从向量库读取股票简称闭词表失败，降级到元数据 Excel: %s", exc)
+                logger.warning("从向量库读取股票简称闭词表失败，降级到元数据 Excel（error_type=%s）", type(exc).__name__)
             if not vocab:
                 try:
                     vocab = load_stock_vocabulary(self.config.EXCEL_METADATA_PATH)
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("加载股票简称闭词表失败（闸门退化为前缀匹配）: %s", exc)
+                    logger.warning("加载股票简称闭词表失败（闸门退化为前缀匹配，error_type=%s）", type(exc).__name__)
         self._stock_vocabulary = vocab
         return vocab
+
+    def _gate_query_entities(
+        self, question: str, candidates: List[Dict[str, Any]], filters: QueryFilters,
+        inherited: Optional[QueryFilters] = None,
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        """按问题显式主体并集过滤候选；代词追问才允许沿用已存会话主体。"""
+        if not getattr(self.config, "ENTITY_GATE_ENABLED", False):
+            return candidates, {"applied": False, "reason": "实体闸门关闭"}
+        vocabulary = self._get_stock_vocabulary()
+        names, codes = query_entities(question, vocabulary, filters.stock_name)
+        if not names and not codes and inherited and re.search(
+            r"该公司|这家公司|它|上述公司|其(?:营收|利润|收入|现金流|毛利|负债|ROIC|ROE)", question,
+        ):
+            names = [inherited.stock_name] if inherited.stock_name else []
+            codes = [inherited.stock_code] if inherited.stock_code else []
+        kept, meta = apply_entity_gate(
+            candidates, stock_names=names, stock_codes=codes,
+            min_keep=self.config.ENTITY_GATE_MIN_KEEP,
+            keep_unknown_entity=self.config.ENTITY_GATE_KEEP_UNKNOWN,
+            known_names=vocabulary,
+        )
+        meta["query_names"], meta["query_codes"] = names, codes
+        return kept, meta
 
     def _get_retriever(self) -> IRetriever:
         """返回当前检索器（IRetriever 接口）。
         默认手写实现（HandwrittenRetriever）；use_langchain_retriever / use_hybrid_retriever 为实验开关，
         打开时分别切换到 LangChainRetriever / 混合检索（向量 + BM25），开关变化后自动重建。
         """
+        if (
+            getattr(self.config, "VECTOR_SEARCH_EXACT", False)
+            and self.use_langchain_retriever and not self.use_hybrid_retriever
+        ):
+            raise ValueError("exact_search_requires_handwritten_vector_retriever")
         flag = (self.use_langchain_retriever, self.use_hybrid_retriever)
         if self._retriever is None or self._retriever_flag != flag:
             if self.use_hybrid_retriever:
@@ -621,7 +680,7 @@ class RAGPipeline:
             data = json.loads(content)
             return QueryFilters(**data)
         except Exception as e:
-            logger.warning(f"LLM 解析过滤条件失败，将不使用过滤: {e}")
+            logger.warning("LLM 解析过滤条件失败，将不使用过滤（error_type=%s）", type(e).__name__)
             return QueryFilters()
     
     def _should_aggregate_table(self, query: str) -> bool:
@@ -630,12 +689,79 @@ class RAGPipeline:
         query_lower = query.lower()
         return True #if any(kw in query_lower for kw in keywords) else False
 
+    def _restore_revenue_growth_rows(
+        self, question: str, hits: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """只从命中文档的唯一原表恢复营收增速行，随后仍走精排与引用核验。"""
+        if not is_revenue_growth_question(question):
+            return hits
+        validator = getattr(self, "citation_validator", None) or CitationValidator(
+            corpus_root=getattr(self.config, "CITATION_CORPUS_ROOT", None),
+        )
+        documents = {}
+        restored = []
+        for hit in hits:
+            payload = hit.get("payload") or {}
+            source = str(payload.get("source") or "")
+            if source not in documents:
+                _, located = validator.locate(source)
+                try:
+                    documents[source] = Path(located).read_text(encoding="utf-8") if located else ""
+                except (OSError, UnicodeError):
+                    documents[source] = ""
+            pair = recover_revenue_growth_pair(question, payload, documents[source])
+            if pair is None:
+                restored.append(hit)
+                continue
+            restored.append({**hit, "payload": {
+                **payload, "content": pair["content"],
+                "revenue_growth_binding": {
+                    **{key: value for key, value in pair.items() if key != "content"},
+                    "source_text_sha256": hashlib.sha256(documents[source].encode("utf-8")).hexdigest(),
+                },
+            }})
+        return restored
+
+    def _restore_weekly_table_rows(
+        self, question: str, hits: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """在既有候选预算内，用指定报告的唯一原表替换一个候选并保留来源定位。"""
+        weekly = is_weekly_question(question)
+        period_like = is_period_question(question)
+        if not (weekly or period_like):
+            return hits
+        scoped = explicit_report_indices(question, hits) or []
+        validator = getattr(self, "citation_validator", None) or CitationValidator(
+            corpus_root=getattr(self.config, "CITATION_CORPUS_ROOT", None),
+        )
+        restored, visited = list(hits), set()
+        for index in scoped:
+            payload = hits[index].get("payload") or {}
+            source = str(payload.get("source") or "")
+            if source in visited:
+                continue
+            visited.add(source)
+            document = read_unique_source(source, validator)
+            if not document:
+                continue
+            tables = parse_source_tables(document)
+            parent = (
+                recover_weekly_parent(question, tables)
+                if weekly else recover_period_parent(question, tables)
+            )
+            if parent is not None:
+                restored[index] = {**hits[index], "payload": {
+                    **payload, "content": parent["content"], "is_table_row": True,
+                    "source_table_binding": parent["binding"],
+                }}
+        return restored
+
     def _aggregate_parent_table(
         self,
         search_results: List[Dict[str, Any]],
         candidate_docs: List[str],
         max_table_len: int = 25000
-    ) -> Tuple[List[str], List[Dict[str, Any]], Dict[int, Dict[str, Any]]]:
+    ) -> Tuple[List[str], List[Dict[str, Any]], Dict[int, Dict[str, Any]], Dict[int, int]]:
         """
         聚合检索结果中的表格行：命中任意一行，则拉取整个表格。
         返回：新的文档内容列表、新的元数据列表（用于后续可能追溯）
@@ -645,40 +771,103 @@ class RAGPipeline:
         top_k = getattr(self.config, "TABLE_AGG_TOPK", 20)
         scope = search_results[:top_k] if top_k and 0 < top_k < len(search_results) else search_results
         parent_ids = set()
+        local_tables, local_keys, source_tables = {}, {}, {}
+        validator = getattr(self, "citation_validator", None) or CitationValidator(
+            corpus_root=getattr(self.config, "CITATION_CORPUS_ROOT", None),
+        )
+
+        def table_key(payload: Dict[str, Any]) -> Tuple[Any, str, str]:
+            return (
+                payload.get("parent_id"), str(payload.get("source") or ""),
+                str(payload.get("table_id") or ""),
+            )
+
         row_indices_map = {}  # parent_id -> 列表，记录在 search_results 中出现的位置
         for i, res in enumerate(scope):
             payload = res["payload"]
+            if payload.get("table_evidence"):
+                continue
+            source = str(payload.get("source") or "")
+            binding = payload.get("source_table_binding")
+            recovered = {"content": payload["content"], "binding": binding} if binding else None
+            if str(payload.get("parent_id") or "").endswith("_tables") and not payload.get("table_id"):
+                if source not in source_tables:
+                    document = read_unique_source(source, validator)
+                    source_tables[source] = parse_source_tables(document) if document else []
+                recovered = recovered or recover_legacy_parent(payload, source_tables[source], max_table_len)
+                if recovered is None:
+                    continue
+            if recovered is not None:
+                binding = recovered["binding"]
+                key = ("original", source, binding["source_text_sha256"], binding["table_index"])
+                if key not in local_tables or binding["method"] == "original_weekly_ranking_cells":
+                    local_tables[key] = {
+                        "text": recovered["content"], "paper_path": source,
+                        "source_table_binding": binding,
+                    }
+                elif local_tables[key]["source_table_binding"]["method"] == "unique_original_table_row":
+                    anchor = str(payload.get("content") or "")
+                    if anchor not in local_tables[key]["text"].splitlines():
+                        merged = anchor + "\n" + local_tables[key]["text"]
+                        if len(merged) > max_table_len:
+                            continue
+                        local_tables[key]["text"] = merged
+                local_keys[i] = key
+                continue
             if payload.get("is_table_row") and payload.get("parent_id"):
-                pid = payload["parent_id"]
+                pid = table_key(payload)
                 parent_ids.add(pid)
                 if pid not in row_indices_map:
                     row_indices_map[pid] = []
                 row_indices_map[pid].append(i)
 
-        if not parent_ids:
+        if not parent_ids and not local_tables:
             return candidate_docs, search_results, table_metadata, {}  # 无表格行，直接返回原样（空 index_map）
 
         # 从 Qdrant 中按 parent_id 拉取所有子块（内存缓存 + 并发 scroll，降低重复/多父表耗时）
-        aggregated_tables = {}
+        aggregated_tables = {key: value["text"] for key, value in local_tables.items()}
+        table_metadata.update({
+            key: {name: value for name, value in table.items() if name != "text"}
+            for key, table in local_tables.items()
+        })
         with self._table_agg_lock:
             cached = {pid: val for pid, val in self._table_agg_cache.items() if pid in parent_ids}
         miss_ids = [pid for pid in parent_ids if pid not in cached]
 
-        def _scroll_table(pid: int) -> Optional[Dict[str, str]]:
-            points, _ = self.qdrant_client.client.scroll(
-                collection_name=self.config.QDRANT_COLLECTION_NAME,
-                scroll_filter=self.qdrant_client.models.Filter(
-                    must=[
-                        self.qdrant_client.models.FieldCondition(
-                            key="parent_id",
-                            match=self.qdrant_client.models.MatchValue(value=pid)
-                        )
-                    ]
-                ),
-                limit=200,  # 假设一个表格最多200行
-                with_payload=True,
-                with_vectors=False
-            )
+        def _scroll_table(key: Tuple[Any, str, str]) -> Optional[Dict[str, str]]:
+            pid, source, table_id = key
+            conditions = [
+                self.qdrant_client.models.FieldCondition(
+                    key="parent_id", match=self.qdrant_client.models.MatchValue(value=pid),
+                )
+            ]
+            for field_name, value in (("source", source), ("table_id", table_id)):
+                if value:
+                    conditions.append(self.qdrant_client.models.FieldCondition(
+                        key=field_name, match=self.qdrant_client.models.MatchValue(value=value),
+                    ))
+            points, offset, seen_offsets = [], None, set()
+            while True:
+                options = {"offset": offset} if offset is not None else {}
+                batch, next_offset = self.qdrant_client.client.scroll(
+                    collection_name=self.config.QDRANT_COLLECTION_NAME,
+                    scroll_filter=self.qdrant_client.models.Filter(must=conditions),
+                    limit=200, with_payload=True, with_vectors=False, **options,
+                )
+                points.extend(batch)
+                if next_offset is None:
+                    break
+                if str(next_offset) in seen_offsets:
+                    logger.warning("父表分页游标重复，保留原候选，不使用不完整父表")
+                    return None
+                seen_offsets.add(str(next_offset))
+                offset = next_offset
+            points = [
+                point for point in points
+                if point.payload.get("parent_id") == pid
+                and (not source or point.payload.get("source") == source)
+                and (not table_id or point.payload.get("table_id") == table_id)
+            ]
             if not points:
                 return None
             # 按 row_index 排序
@@ -694,14 +883,16 @@ class RAGPipeline:
 
         if miss_ids:
             with ThreadPoolExecutor(max_workers=4) as executor:
-                for pid, table in zip(miss_ids, executor.map(_scroll_table, miss_ids)):
+                futures = [executor.submit(copy_context().run, _scroll_table, pid) for pid in miss_ids]
+                for pid, future in zip(miss_ids, futures):
+                    table = future.result()
                     if table is None:
                         continue
                     aggregated_tables[pid] = table["text"]
                     table_metadata[pid] = {"paper_path": table["paper_path"]}
             with self._table_agg_lock:
                 self._table_agg_cache.update(
-                    {pid: {"text": aggregated_tables[pid], "paper_path": table_metadata[pid]["paper_path"]} for pid in aggregated_tables}
+                    {pid: {"text": aggregated_tables[pid], "paper_path": table_metadata[pid]["paper_path"]} for pid in miss_ids if pid in aggregated_tables}
                 )
                 if len(self._table_agg_cache) > 5000:
                     self._table_agg_cache.clear()
@@ -717,7 +908,7 @@ class RAGPipeline:
         index_map: Dict[int, int] = {}
         for i, doc in enumerate(candidate_docs):
             payload = search_results[i]["payload"]
-            pid = payload.get("parent_id")
+            pid = local_keys.get(i, table_key(payload))
             if pid and pid in aggregated_tables:
                 if pid not in used_parents:
                     new_idx = len(new_candidate_docs)
@@ -733,19 +924,159 @@ class RAGPipeline:
 
         return new_candidate_docs, search_results, aggregated_meta, index_map
 
+    def _validate_retrieval_candidate(self) -> None:
+        """在外部调用前拒绝未覆盖的候选模式，默认配置不改变原链路。"""
+        mode = getattr(self.config, "TABLE_RERANK_REPRESENTATION", "current")
+        exact = getattr(self.config, "VECTOR_SEARCH_EXACT", False)
+        delivery = (
+            getattr(self.config, "TABLE_REQUIRED_FACTS_ENABLED", False)
+            or getattr(self.config, "TABLE_QUERY_ROWS_ENABLED", False)
+        )
+        if mode not in {"current", "header_and_hit_row", "whole_table"}:
+            raise ValueError("unknown_table_rerank_representation")
+        if (exact or mode != "current" or delivery) and getattr(self, "use_langchain_chain", False):
+            raise ValueError("retrieval_candidate_requires_product_handwritten_pipeline")
+        if delivery and getattr(self.config, "ADAPTIVE_EVIDENCE_ENABLED", False):
+            raise ValueError("table_delivery_candidate_not_validated_with_adaptive_evidence")
+        if getattr(self.config, "TABLE_QUERY_ROWS_ENABLED", False):
+            if not getattr(self.config, "TABLE_EVIDENCE_REPAIR_ENABLED", True):
+                raise ValueError("table_query_rows_requires_table_evidence_repair")
+            if any(
+                type(value) is not int or value <= 0 for value in (
+                    getattr(self.config, "TABLE_QUERY_ROWS_MAX_ADDED_CHARS", 2000),
+                    getattr(self.config, "TABLE_QUERY_ROWS_TOTAL_ADDED_CHARS", 6000),
+                    getattr(self.config, "TABLE_QUERY_ROWS_MAX_CONTEXT_CHARS", 20000),
+                )
+            ):
+                raise ValueError("invalid_table_delivery_budget")
+        if exact and getattr(self, "use_langchain_retriever", False) and not getattr(self, "use_hybrid_retriever", False):
+            raise ValueError("exact_search_requires_handwritten_vector_retriever")
+        if mode != "current" and (
+            getattr(self.config, "RERANK_MODEL", "") != "qwen3-rerank"
+            or not 0 < getattr(self.config, "TABLE_RERANK_DOCUMENT_BYTES", 3800) <= 3800
+            or not 0 < getattr(self.config, "TABLE_RERANK_REQUEST_BYTES", 110000) <= 110000
+        ):
+            raise ValueError("invalid_table_rerank_candidate_configuration")
+
+    def _restore_candidate_table_evidence(
+        self, hits: List[Dict[str, Any]], question: str = "",
+    ) -> List[Dict[str, Any]]:
+        """为候选旧表行补齐唯一原表上下文，复用可溯源读取且不改索引。"""
+        if not getattr(self.config, "TABLE_EVIDENCE_REPAIR_ENABLED", True):
+            return hits
+        validator = getattr(self, "citation_validator", None) or CitationValidator(
+            corpus_root=getattr(self.config, "CITATION_CORPUS_ROOT", None),
+        )
+        return restore_table_evidence(
+            hits, lambda source: read_unique_source(source, validator),
+            question=question if getattr(self.config, "EVIDENCE_SELECTION_ENABLED", True) else "",
+            include_rerank_table=getattr(self.config, "TABLE_RERANK_REPRESENTATION", "current") != "current",
+        )
+
+    def _select_evidence(
+        self, question: str, ranked: List[Dict[str, Any]],
+        hits: List[Dict[str, Any]], documents: List[str],
+        metadata: Dict[int, Dict[str, Any]], mapping: Dict[int, int],
+        rerank_contexts: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """按实际候选正文选择证据，并将原始分数与选择理由写入请求Trace。"""
+        candidates = []
+        for index, document in enumerate(documents):
+            original = hits[mapping.get(index, index) if mapping else index]
+            candidates.append({
+                **original, "payload": {
+                    **original["payload"], **metadata.get(index, {}), "content": document,
+                },
+            })
+        refine = getattr(self.config, "EVIDENCE_SELECTION_ENABLED", True)
+        limit = self.config.RERANK_TOP_N
+        context_limit = getattr(self.config, "GENERATOR_CONTEXT_TOP_N", 10)
+        if context_limit and context_limit > 0:
+            limit = min(limit, context_limit)
+        selected = select_query_evidence(
+            question, ranked, candidates, limit, self.config.RERANK_MAX_PER_FILE,
+            refine=refine, min_score=getattr(self.config, "EVIDENCE_MIN_RERANK_SCORE", None),
+            required_facts=getattr(self.config, "TABLE_REQUIRED_FACTS_ENABLED", False),
+        )
+        trace = get_trace()
+        if trace is not None:
+            scores = {item["index"]: item.get("relevance_score") for item in ranked}
+            selected_by_index = {item["index"]: item for item in selected}
+            trace.extra.setdefault("evidence_selection_runs", []).append({
+                "query_sha256": hashlib.sha256(question.encode("utf-8")).hexdigest(),
+                "refine_enabled": refine,
+                "required_facts_enabled": getattr(self.config, "TABLE_REQUIRED_FACTS_ENABLED", False),
+                "selection_phase": "adaptive_input_priority" if getattr(self.config, "ADAPTIVE_EVIDENCE_ENABLED", False) else "generation_candidates",
+                "min_score": getattr(self.config, "EVIDENCE_MIN_RERANK_SCORE", None),
+                "context_limit": limit,
+                "candidates": [
+                    {
+                        "index": index,
+                        "source": candidate["payload"].get("source") or candidate["payload"].get("paper_path"),
+                        "content_sha256": hashlib.sha256(documents[index].encode("utf-8")).hexdigest(),
+                        "rerank_input_sha256": (
+                            hashlib.sha256(rerank_contexts[index].encode("utf-8")).hexdigest()
+                            if rerank_contexts is not None else None
+                        ),
+                        "reranked": index in scores, "relevance_score": scores.get(index),
+                        "selected": index in selected_by_index,
+                        "selection_reason": selected_by_index.get(index, {}).get("evidence_selection", "rerank") if index in selected_by_index else evidence_filter_reason(question, candidate["payload"]) or "not_selected",
+                        "covered_requirements": selected_by_index.get(index, {}).get("covered_requirements", []),
+                        "source_table_binding": candidate["payload"].get("source_table_binding"),
+                    } for index, candidate in enumerate(candidates)
+                ],
+            })
+        return selected
+
+    def _project_selected_table_rows(
+        self, question: str, hits: List[Dict[str, Any]], documents: List[str],
+        metadata: Dict[int, Dict[str, Any]], mapping: Dict[int, int],
+        ranked: List[Dict[str, Any]],
+    ) -> Tuple[List[str], Dict[int, Dict[str, Any]]]:
+        """仅为已选材料投影显式所问的同表原始行，保持精排输入与来源绑定不变。"""
+        if not getattr(self.config, "TABLE_QUERY_ROWS_ENABLED", False):
+            return documents, metadata
+        payloads = [
+            {**hits[mapping.get(index, index)]["payload"], **metadata.get(index, {})}
+            for index in range(len(documents))
+        ]
+        validator = getattr(self, "citation_validator", None) or CitationValidator(
+            corpus_root=getattr(self.config, "CITATION_CORPUS_ROOT", None),
+        )
+        projected, overrides, audit = project_selected_rows(
+            question, documents, payloads, [item["index"] for item in ranked],
+            lambda source: read_unique_source(source, validator),
+            max_added_chars=getattr(self.config, "TABLE_QUERY_ROWS_MAX_ADDED_CHARS", 2000),
+            total_added_chars=getattr(self.config, "TABLE_QUERY_ROWS_TOTAL_ADDED_CHARS", 6000),
+            max_context_chars=getattr(self.config, "TABLE_QUERY_ROWS_MAX_CONTEXT_CHARS", 20000),
+        )
+        updated_metadata = dict(metadata)
+        for index, override in overrides.items():
+            updated_metadata[index] = {**metadata.get(index, {}), **override}
+        trace = get_trace()
+        if trace is not None:
+            trace.extra.setdefault("table_delivery_runs", []).append({
+                "query_sha256": hashlib.sha256(question.encode("utf-8")).hexdigest(), **audit,
+            })
+        return projected, updated_metadata
+
     def _build_candidate_contexts(
         self,
         search_results: List[Dict[str, Any]],
         candidate_docs: List[str],
         aggregated_meta: Dict[int, Dict[str, Any]],
         agg_index_map: Dict[int, int],
+        *,
+        for_rerank: bool = False,
+        question: str = "",
     ) -> List[str]:
         """按候选索引拼“元数据 + 正文”，供生成使用。
 
-        只影响生成上下文；rerank 仍用 ``candidate_docs`` 正文，引用构建仍用完整
-        ``candidate_docs``，因此不会改变既有引用口径。
+        精排与生成共用带主体和来源的上下文；引用内容仍取candidate_docs原文，
+        避免表行缺少公司名而在精排阶段丢失主体。
         """
         contexts: List[str] = []
+        payloads: List[Dict[str, Any]] = []
         for i, doc in enumerate(candidate_docs):
             if agg_index_map and i in agg_index_map:
                 original = search_results[agg_index_map[i]]["payload"]
@@ -756,8 +1087,99 @@ class RAGPipeline:
             payload = dict(original)
             if aggregated_meta and i in aggregated_meta:
                 payload.update(aggregated_meta[i])
-            contexts.append(build_evidence_context(doc, payload))
+            payloads.append(payload)
+            ranking_text = (payload.get("table_evidence") or {}).get("rerank_content")
+            contexts.append(build_evidence_context(
+                ranking_text if for_rerank and ranking_text else doc, payload,
+            ))
+        mode = getattr(self.config, "TABLE_RERANK_REPRESENTATION", "current")
+        if for_rerank and mode != "current":
+            if getattr(self.config, "RERANK_MODEL", "") != "qwen3-rerank":
+                raise ValueError("table_rerank_candidate_requires_qwen3_rerank")
+            contexts, audit = build_table_rerank_contexts(
+                question, candidate_docs, payloads, mode=mode,
+                document_byte_limit=getattr(self.config, "TABLE_RERANK_DOCUMENT_BYTES", 3800),
+                request_byte_limit=getattr(self.config, "TABLE_RERANK_REQUEST_BYTES", 110000),
+                top_n=self.config.RERANK_TOP_N * self.config.RERANK_OVERSAMPLE,
+            )
+            trace = get_trace()
+            if trace is not None:
+                trace.extra.setdefault("table_rerank_representation_runs", []).append(audit)
         return contexts
+
+    def _judge_adaptive_evidence(self, request: Dict[str, Any], timeout: float) -> str:
+        """单次判定调用，禁用SDK自动重试；usage独立记录，不覆盖答案生成用量。"""
+        model = getattr(self.config, "ADAPTIVE_EVIDENCE_MODEL", "qwen-flash")
+        client = self.llm_generator.client.with_options(max_retries=0, timeout=max(0.01, timeout))
+        response = client.chat.completions.create(
+            model=model, messages=[{"role": "user", "content": evidence_prompt(request)}],
+            temperature=0, max_tokens=getattr(self.config, "ADAPTIVE_EVIDENCE_MAX_OUTPUT_TOKENS", 1536),
+            extra_body={"enable_thinking": False},
+        )
+        trace = get_trace()
+        if trace is not None:
+            usage = getattr(response, "usage", None)
+            trace.extra.setdefault("adaptive_evidence_judge_usage", []).append({
+                "model": model,
+                "usage": usage.model_dump() if hasattr(usage, "model_dump") else usage if isinstance(usage, dict) else None,
+            })
+        return response.choices[0].message.content or ""
+
+    def _adaptive_candidate_evidence(
+        self, question: str, hits: List[Dict[str, Any]], documents: List[str],
+        metadata: Dict[int, Dict[str, Any]], mapping: Dict[int, int],
+        ranked: List[Dict[str, Any]], filters: QueryFilters,
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        """把原候选和表头绑定接入按需闭环；补查复用原题主体与来源限制。"""
+        candidates = []
+        for index, document in enumerate(documents):
+            original = hits[mapping.get(index, index) if mapping else index]
+            payload = {**original["payload"], **metadata.get(index, {}), "content": document}
+            if metadata.get(index, {}).get("paper_path"):
+                payload["source"] = metadata[index]["paper_path"]
+            candidates.append({**original, "payload": payload})
+
+        def prepare(query: str, recalled: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            cleaned = prepare_evidence_hits(recalled)
+            scoped = explicit_report_indices(query, cleaned)
+            if scoped is not None:
+                cleaned = [cleaned[index] for index in scoped]
+            if getattr(self.config, "ROW_GATE_ENABLED", False):
+                cleaned, _ = apply_row_gate(
+                    cleaned, known_names=self._get_stock_vocabulary(),
+                    max_chars=getattr(self.config, "ROW_GATE_MAX_CHARS", 200),
+                )
+            cleaned, _ = self._gate_query_entities(query, cleaned, filters)
+            if getattr(self.config, "BOILERPLATE_STRIP_ENABLED", False):
+                cleaned = [hit for hit in cleaned if hit["payload"].get("chunk_type") != "boilerplate"]
+            cleaned = self._restore_revenue_growth_rows(query, cleaned)
+            cleaned = self._restore_weekly_table_rows(query, cleaned)
+            return self._restore_candidate_table_evidence(cleaned)
+
+        budget = EvidenceBudget(
+            max_rounds=getattr(self.config, "ADAPTIVE_EVIDENCE_MAX_ROUNDS", 1),
+            max_candidates=getattr(self.config, "ADAPTIVE_EVIDENCE_MAX_CANDIDATES", 100),
+            max_input_chars=getattr(self.config, "ADAPTIVE_EVIDENCE_MAX_INPUT_CHARS", 48000),
+            max_candidate_chars=getattr(self.config, "ADAPTIVE_EVIDENCE_MAX_CANDIDATE_CHARS", 4000),
+            max_context_chars=getattr(self.config, "ADAPTIVE_EVIDENCE_MAX_CONTEXT_CHARS", 20000),
+            max_seconds=getattr(self.config, "ADAPTIVE_EVIDENCE_MAX_SECONDS", 90),
+            top_k=self.config.RETRIEVAL_K,
+            top_n=min(self.config.RERANK_TOP_N, getattr(self.config, "GENERATOR_CONTEXT_TOP_N", 10) or self.config.RERANK_TOP_N),
+        )
+        retriever = AdaptiveEvidenceRetriever(
+            self._get_retriever(), self.reranker, self._judge_adaptive_evidence, budget, prepare,
+            rerank_contexts=(
+                lambda query, recalled: self._build_candidate_contexts(
+                    recalled, [hit["payload"]["content"] for hit in recalled], {}, {},
+                    for_rerank=True, question=query,
+                )
+            ) if getattr(self.config, "TABLE_RERANK_REPRESENTATION", "current") != "current" else None,
+        )
+        selected = retriever.select(question, candidates, ranked)
+        trace = get_trace()
+        if trace is not None:
+            trace.extra.setdefault("adaptive_evidence_runs", []).append(retriever.report)
+        return selected, retriever.report
     
     def _generate_summaries(self, texts: List[str], batch_size: int = 20) -> List[str]:
         """
@@ -788,26 +1210,22 @@ class RAGPipeline:
                     summary = response.choices[0].message.content.strip()
                     batch_summaries.append(summary)
                 except Exception as e:
-                    logger.warning(f"摘要生成失败，回退截断: {e}")
+                    logger.warning("摘要生成失败，回退截断（error_type=%s）", type(e).__name__)
                     batch_summaries.append(text[:100] + "...")
             summaries.extend(batch_summaries)
             # 避免请求过快
             time.sleep(0.5)
         return summaries
 
-    def build_index(self, force_rebuild: bool = False):
+    def build_index(self, force_rebuild: bool = False) -> None:
         """
         构建向量索引
 
-        步骤：加载文档 → 分块 → 生成Embedding → 存入Qdrant
+        步骤：加载并核对来源 → 分块 → 生成Embedding → 清理旧集合（重建时）→ 存入Qdrant
 
         Args:
             force_rebuild: 是否强制重建（清空已有数据）
         """
-        if force_rebuild:
-            logger.warning("强制重建索引，将清空现有数据")
-            self.qdrant_client.clear_collection()
-
         # 1. 加载个股研报
         stock_docs = load_markdown_documents(
             self.config.MARKDOWN_DIR,
@@ -823,6 +1241,9 @@ class RAGPipeline:
         if not all_docs:
             logger.error("未找到任何Markdown文档，请检查路径")
             return
+        if force_rebuild:
+            coverage = validate_rebuild_coverage(self.qdrant_client.scroll_all(), all_docs)
+            logger.info("重建来源覆盖检查通过：%s", coverage)
 
         # 2. 分块
         chunks = split_documents(
@@ -836,6 +1257,8 @@ class RAGPipeline:
             strip_boilerplate=getattr(self.config, "BOILERPLATE_STRIP_ENABLED", False),
             row_fact_mode=getattr(self.config, "TABLE_ROW_FACT_MODE", "off"),
         )
+        if not chunks:
+            raise ValueError("没有有效分块，保留现有索引")
         # ----- 为非表格行生成摘要 -----
         non_table_texts = []
         non_table_indices = []
@@ -855,6 +1278,8 @@ class RAGPipeline:
         # 3. 生成Embedding
         texts = [chunk["content"] for chunk in chunks]
         embeddings = self.embedding_client.generate_embeddings(texts, text_type="document")
+        if len(embeddings) != len(chunks):
+            raise ValueError("Embedding数量与分块不一致，保留现有索引")
 
         # 4. 构建payload（包含文本和元数据）
         payloads = []
@@ -866,6 +1291,9 @@ class RAGPipeline:
             payloads.append(payload)
 
         # 5. 存入Qdrant
+        if force_rebuild:
+            logger.warning("来源与Embedding准备完成，开始替换现有索引")
+            self.qdrant_client.clear_collection()
         self.qdrant_client.insert_vectors(embeddings, payloads)
 
         logger.info("索引构建完成！")
@@ -992,7 +1420,7 @@ class RAGPipeline:
                 self._img_title_cache[cache_key] = title
             return title
         except Exception as e:
-            logger.warning(f"LLM提取图片标题失败: {e}")
+            logger.warning("LLM 提取图片标题失败（error_type=%s）", type(e).__name__)
             return ""
 
     def _build_reference_for_doc(self, idx: int, search_results: List[Dict], candidate_docs: List[str], aggregated_meta: Dict[int, Dict[str, Any]] = None, index_map: Optional[Dict[int, int]] = None) -> Dict[str, Any]:
@@ -1012,8 +1440,10 @@ class RAGPipeline:
         chunk_total: Optional[int] = None
         payload: Dict[str, Any] = {}
         chunk_type = "text"
-        if aggregated_meta and idx in aggregated_meta:
+        if aggregated_meta and idx in aggregated_meta and "paper_path" in aggregated_meta[idx]:
             meta = aggregated_meta[idx]
+            if orig_idx < len(search_results):
+                payload = search_results[orig_idx]["payload"]
             paper_path = meta.get("paper_path", "聚合表格/多源")
             full_text = candidate_docs[idx]
             chunk_type = "table"
@@ -1028,10 +1458,7 @@ class RAGPipeline:
             chunk_total = payload.get("chunk_total")
             chunk_type = _resolve_chunk_type(payload)
             full_text = candidate_docs[idx] if idx < len(candidate_docs) else payload.get("content", "")
-            # 优先使用预生成的摘要
-            summary_text = payload.get("summary")
-            if not summary_text:
-                summary_text = full_text[:200]
+            summary_text = full_text[:1200] if payload.get("source_table_binding") else full_text[:200]
         else:
             paper_path = "未知来源"
             full_text = candidate_docs[idx] if idx < len(candidate_docs) else ""
@@ -1075,6 +1502,24 @@ class RAGPipeline:
             "text_total": text_total,
             "text_truncated": text_truncated,
         }
+        if payload.get("generated_description_removed"):
+            ref["generated_description_removed"] = True
+        binding = (aggregated_meta or {}).get(idx, {}).get("source_table_binding") or payload.get("source_table_binding")
+        if binding:
+            ref["source_table_binding"] = dict(binding)
+        evidence = (aggregated_meta or {}).get(idx, {}).get("table_evidence") or payload.get("table_evidence")
+        if evidence:
+            ref["table_excerpt"] = {
+                key: value for key, value in evidence.items()
+                if key not in {"parent_markdown", "original_row", "rerank_content", "rerank_table"}
+            }
+            ref["parent_markdown"] = evidence["parent_markdown"]
+        if chunk_type != "table" and payload:
+            from tools.research_scope import build_report_scope_material
+
+            scope_material = build_report_scope_material(full_text, payload)
+            if scope_material:
+                ref["report_scope_material"] = scope_material
         # 引用全文默认不进 API payload（体积约 8 倍）；评测 / 人工复核用
         # CITATION_FULL_TEXT_IN_PAYLOAD=1 开启（口径见 tools/claim_evidence_locator.py）
         attach_full_text(ref, full_text)
@@ -1083,7 +1528,7 @@ class RAGPipeline:
         ref["_full_text"] = full_text
         return ref
     
-    def _annotate_reference_claims(self, result: Dict[str, Any]) -> None:
+    def _annotate_reference_claims(self, result: Dict[str, Any], question: str = "") -> None:
         """给引用条目补 claim 级定位（产品层，与评测层共享 tools/claim_evidence_locator.py）。
 
         引用卡片原先只有「块级摘要」，看不出这条引用**支撑答案里的哪句话**。这里用与评测层
@@ -1109,18 +1554,20 @@ class RAGPipeline:
             if not isinstance(ref, dict):
                 materials.append({"full_text": ""})
                 continue
-            materials.append(
-                {
+            material = {
                     "paper_path": ref.get("paper_path", ""),
                     "chunk_index": ref.get("chunk_index"),
                     "is_sql_material": ref.get("is_sql_material", False),
-                    "full_text": ref.pop("_full_text", "") or ref.get("text", ""),
+                    "full_text": ref.pop("_full_text", "") or ref.get("full_text") or ref.get("text", ""),
+                    "evidence_id": ref.get("evidence_id"),
                 }
-            )
+            if "_claim_answer_spans" in ref:
+                material["answer_spans"] = ref.pop("_claim_answer_spans")
+            materials.append(material)
         try:
-            blocks = locate_claims_per_reference(str(result.get("content") or ""), materials)
+            blocks = locate_claims_per_reference(str(result.get("content") or ""), materials, question=question)
         except Exception as e:  # noqa: BLE001
-            logger.warning("claim 级引用定位失败（回退块级摘要）: %s", e)
+            logger.warning("claim 级引用定位失败（回退块级摘要，error_type=%s）", type(e).__name__)
             return
         for ref, ref_claims in zip(references, blocks):
             if isinstance(ref, dict):
@@ -1137,25 +1584,34 @@ class RAGPipeline:
                     if state.user_id == user_id:
                         return state
             except Exception as e:  # noqa: BLE001
-                logger.warning("会话记忆加载失败(user_id=%s): %s", user_id, e)
-        return ConversationState(user_id=user_id)
+                logger.warning("会话记忆加载失败（error_type=%s）", type(e).__name__)
+        cached = runtime_for(self).load(user_id)
+        return ConversationState.from_dict(cached) if cached else ConversationState(user_id=user_id)
 
     def _save_conversation(self, state: ConversationState) -> None:
         """持久化会话状态快照（按 user_id）"""
         if self.memory_store is None:
+            runtime_for(self).save(state, self.config.MEMORY_TTL_SECONDS)
             return
         try:
             self.memory_store.set(state.user_id, state.to_dict(), ttl=self.config.MEMORY_TTL_SECONDS)
         except Exception as e:  # noqa: BLE001
-            logger.warning("会话记忆保存失败(user_id=%s): %s", state.user_id, e)
+            logger.warning("会话记忆保存失败（error_type=%s）", type(e).__name__)
+            runtime_for(self).save(state, self.config.MEMORY_TTL_SECONDS)
 
+    @conversation_turn
     def reset_conversation(self, user_id: str = "default") -> None:
         """清空指定用户的会话记忆（内存 + 持久化）"""
+        for name in ("_langgraph_multi_planner", "_langgraph_planner"):
+            planner = getattr(self, name, None)
+            if planner is not None:
+                planner.reset(user_id)
+        runtime_for(self).delete(user_id)
         if self.memory_store is not None:
             try:
                 self.memory_store.delete(user_id)
             except Exception as e:  # noqa: BLE001
-                logger.warning("会话记忆删除失败(user_id=%s): %s", user_id, e)
+                logger.warning("会话记忆删除失败（error_type=%s）", type(e).__name__)
         if self.conversation_state.user_id == user_id:
             self.conversation_state = ConversationState(user_id=user_id)
 
@@ -1184,9 +1640,12 @@ class RAGPipeline:
             return self._langgraph_planner
         return self.agent_planner
 
+    @conversation_turn
     def agent_query(self, question: str, user_id: str = "default", verbose: bool = True, on_stage: Optional[Callable[[str], None]] = None, on_chunk: Optional[Callable[[str], None]] = None) -> dict:
         trace = get_trace()
         agent_started = time.perf_counter()
+        original_question = question
+        names = []
         # B-28 错字归一化（Agent 入口统一处理，覆盖 handwritten / langgraph 两后端）：
         # 在拆解前还原公司简称/指标错字（云白要→云南白药、资产负债绿→资产负债率 等），
         # 避免 supervisor 先改写错字导致后续无法纠回（C2011 根因）
@@ -1197,10 +1656,10 @@ class RAGPipeline:
                 names = load_company_abbrs_from_config(self.config)
                 norm_question, fixes = normalize_question_typos(question, names)
                 if fixes:
-                    logger.info("B-28 错字归一化(agent_query 入口): %r -> %r（%s）", question, norm_question, fixes)
+                    logger.info("B-28 错字归一化(agent_query 入口)完成（fix_count=%d）", len(fixes))
                 question = norm_question
             except Exception as exc:  # noqa: BLE001
-                logger.warning("B-28 错字归一化跳过（不影响主流程）: %s", exc)
+                logger.warning("B-28 错字归一化跳过（不影响主流程，error_type=%s）", type(exc).__name__)
         # 按 user_id 加载会话（持久化存储优先；重启后跨进程恢复）
         state = self._load_conversation(user_id)
         self.conversation_state = state
@@ -1213,27 +1672,104 @@ class RAGPipeline:
                 print("[系统] 对话已超时，已开始新话题。")
         state.last_active = current_time
 
-        # 意图清晰，执行真正的 Agent，并传入历史（后端：handwritten 自研默认 / langgraph 实验）
-        answer = self._get_agent_planner().execute(
-            user_query=question,
-            history=state.history,
-            user_id=user_id,
-            verbose=verbose,
-            on_stage=on_stage,
-            on_chunk=on_chunk,
+        from core.evidence_contracts import metric_scope_text
+
+        # 仅用正向指标构建会话槽位；传给规划器的原文仍须保留排除条件。
+        scope_text = metric_scope_text(question)
+        effective_question, financial_context, clarification = resolve_financial_context(
+            scope_text, state.financial_context, names,
+            pending_question=state.pending_question,
         )
+        if not clarification and effective_question.endswith(scope_text):
+            # 独立的完整合并口径查数无需继承前缀，避免重复指标破坏唯一字段约束。
+            from agents.source_routing import explicit_source_tasks
+
+            if explicit_source_tasks(question, []) == [{"agent": "financial", "query": question}]:
+                effective_question = question
+            elif scope_text != question:
+                effective_question = effective_question.removesuffix(scope_text) + question
+        state.financial_context = financial_context
+
+        from core.evidence_contracts import build_requirements, merge_clarification_requirements
+        from memory.evidence_runtime import ContractObserver, contract_scope
+
+        observer = None
+        reliability_enabled = bool(getattr(self.config, "AGENT_RELIABILITY_ENABLED", False))
+        if reliability_enabled or getattr(self.config, "AGENT_CONTRACT_SHADOW", False):
+            try:
+                contract = build_requirements(
+                    original_question, state.evidence_contract, names,
+                    turn=len(state.rounds) + 1,
+                )
+                if state.pending_question and not clarification and financial_context:
+                    contract = merge_clarification_requirements(
+                        original_question, effective_question, state.pending_question,
+                        financial_context, state.evidence_contract, names,
+                        turn=len(state.rounds) + 1,
+                    )
+                observer = ContractObserver(
+                    contract, max(1, getattr(self.config, "AGENT_CONTRACT_MAX_FACTS", 100)),
+                )
+                if reliability_enabled:
+                    from core.agent_reliability import ReliabilityObserver, active_requirements
+
+                    observer = ReliabilityObserver(
+                        active_requirements(contract, state.evidence_contract),
+                        max(1, getattr(self.config, "AGENT_CONTRACT_MAX_FACTS", 100)),
+                        max(1, getattr(self.config, "AGENT_RELIABILITY_MAX_SOURCE_CHARS", 100000)),
+                    )
+            except Exception as exc:
+                logger.warning("需求影子契约初始化失败: %s", type(exc).__name__)
+                if reliability_enabled:
+                    raise RuntimeError("reliability_contract_initialization_failed") from exc
+        if observer is None:
+            state.evidence_contract = {}
+            state.evidence_observation = {}
+
+        # 意图清晰，执行真正的 Agent，并传入历史（后端：handwritten 自研默认 / langgraph 实验）
+        if clarification:
+            answer = {
+                "content": clarification, "image": [], "references": [],
+                "route_type": "financial", "needs_clarification": True,
+            }
+            state.pending_question = state.pending_question or question
+            state.clarify_question = clarification
+            state.status = ClarifyStatus.NEED_CLARIFY
+        else:
+            with contract_scope(observer):
+                answer = self._get_agent_planner().execute(
+                    user_query=effective_question,
+                    history=state.history,
+                    user_id=user_id,
+                    verbose=verbose,
+                    on_stage=on_stage,
+                    on_chunk=None if reliability_enabled else on_chunk,
+                )
+            state.pending_question = None
+            state.clarify_question = None
+            state.status = ClarifyStatus.READY
+        if observer is not None:
+            try:
+                state.evidence_contract = observer.contract
+                state.evidence_observation = observer.report()
+                if trace is not None:
+                    trace.extra["agent_contract_shadow"] = {
+                        "fact_count": len(observer.facts),
+                        "missing_binding_count": len(state.evidence_observation["inspection"]["missing_bindings"]),
+                        "error_count": len(observer.errors),
+                    }
+            except Exception as exc:
+                logger.warning("影子契约收口失败: %s", type(exc).__name__)
         # answer 现在是字典
         if trace is not None:
             trace.record_stage("agent_total_ms", (time.perf_counter() - agent_started) * 1000.0)
             trace.extra["agent_backend"] = getattr(self.config, "AGENT_PLANNER_BACKEND", None)
             trace.extra["multi_agent"] = bool(getattr(self.config, "AGENT_LANGGRAPH_MULTI_AGENT", False))
         # claim 级引用定位：聚合答案与各子链路引用在此刻才齐备，就地补 ref["claims"]
-        self._annotate_reference_claims(answer)
+        self._annotate_reference_claims(answer, question=effective_question)
         state.history.append({"role": "user", "content": question})
         state.history.append({"role": "assistant", "content": json.dumps(answer, ensure_ascii=False)})
         state.last_active = time.time()
-        state.pending_question = None
-        state.status = ClarifyStatus.READY
 
         # 将本轮回答加入 rounds 列表
         state.rounds.append(answer)
@@ -1241,6 +1777,8 @@ class RAGPipeline:
         # 持久化会话快照（按 user_id）
         self._save_conversation(state)
 
+        if reliability_enabled and on_chunk is not None:
+            on_chunk(str(answer.get("content") or ""))
         return answer
 
     def get_accumulated_sql(self, user_id: str = "default") -> List[Dict[str, Any]]:
@@ -1257,11 +1795,13 @@ class RAGPipeline:
                 pass
         return []
     
+    @conversation_turn
     def conversational_query(self, user_input: str, user_id: str = "default", verbose: bool = True) -> Tuple[str, bool]:
         """
         执行一轮对话查询。
         返回: (回复内容, 是否已完成一次完整问答)
         """
+        self._validate_retrieval_candidate()
         # B-28 错字归一化（Agent 入口统一处理，覆盖 handwritten / langgraph 两后端）：
         # 在拆解前还原公司简称/指标错字（云白要→云南白药、资产负债绿→资产负债率 等），
         # 避免 supervisor 先改写错字导致后续无法纠回（C2011 根因）
@@ -1272,10 +1812,10 @@ class RAGPipeline:
                 names = load_company_abbrs_from_config(self.config)
                 normalized_input, fixes = normalize_question_typos(user_input, names)
                 if fixes:
-                    logger.info("B-28 错字归一化(conversational_query 入口): %r -> %r（%s）", user_input, normalized_input, fixes)
+                    logger.info("B-28 错字归一化(conversational_query 入口)完成（fix_count=%d）", len(fixes))
                 user_input = normalized_input
             except Exception as exc:  # noqa: BLE001
-                logger.warning("B-28 错字归一化跳过（不影响主流程）: %s", exc)
+                logger.warning("B-28 错字归一化跳过（不影响主流程，error_type=%s）", type(exc).__name__)
         # 按 user_id 加载会话（持久化存储优先；重启后跨进程恢复）
         state = self._load_conversation(user_id)
         self.conversation_state = state
@@ -1322,7 +1862,7 @@ class RAGPipeline:
             print(f"[过滤条件] {self.conversation_state.filters}")
 
         # 向量检索（软过滤：不硬过滤，召回后用元数据匹配得分重排，与 query() 保持一致） 
-        search_results = self._get_retriever().retrieve(user_input, query_filter=None)
+        search_results = prepare_evidence_hits(self._get_retriever().retrieve(user_input, query_filter=None))
         # 裸表行闸门（B-59 A，默认关）：先清掉「提到公司但不含指标词」的表格碎片，再做主体硬过滤
         if getattr(self.config, "ROW_GATE_ENABLED", False):
             search_results, row_meta = apply_row_gate(
@@ -1332,18 +1872,11 @@ class RAGPipeline:
             )
             if verbose:
                 print(f"[裸表行闸门] 丢弃 {row_meta['dropped']}/{row_meta['n_in']} 条")
-        # 实体硬闸门（L5-B，默认关）：与 query() 同一套逻辑（保持候选顺序；命中不足 min_keep 时自动跳过）
-        if getattr(self.config, "ENTITY_GATE_ENABLED", False):
-            search_results, gate_meta = apply_entity_gate(
-                search_results,
-                stock_name=self.conversation_state.filters.stock_name,
-                stock_code=self.conversation_state.filters.stock_code,
-                min_keep=self.config.ENTITY_GATE_MIN_KEEP,
-                keep_unknown_entity=self.config.ENTITY_GATE_KEEP_UNKNOWN,
-                known_names=self._get_stock_vocabulary(),
-            )
-            if verbose:
-                print(f"[实体闸门] {gate_meta['reason']}")
+        search_results, gate_meta = self._gate_query_entities(
+            user_input, search_results, new_filters, inherited=self.conversation_state.filters,
+        )
+        if verbose:
+            print(f"[实体闸门] {gate_meta['reason']}")
         # 软约束：融合元数据匹配得分，重新排序
         alpha = 0.8
         for res in search_results:
@@ -1356,6 +1889,7 @@ class RAGPipeline:
         if verbose:
             print(f"\n[检索阶段] 召回 {len(search_results)} 个相关片段")
 
+        search_results = self._restore_candidate_table_evidence(search_results, user_input)
         candidate_docs = [res["payload"]["content"] for res in search_results]
 
         # 可选：父表聚合
@@ -1368,25 +1902,47 @@ class RAGPipeline:
             agg_index_map = {}
 
         # Rerank（请求 oversample 条，再按每文件上限收敛回 RERANK_TOP_N）
-        rerank_results = self.reranker.rerank(
-            query=user_input,
-            documents=candidate_docs,
-            top_n=self.config.RERANK_TOP_N * self.config.RERANK_OVERSAMPLE
-        )
-        # 多样性按候选列表对齐文件键（聚合后 candidate_docs 与 search_results 索引不再一一对应）
-        diversity_keys = (
-            [search_results[agg_index_map[i]] for i in range(len(candidate_docs))] if agg_index_map else search_results
-        )
-        rerank_results = apply_file_diversity(
-            rerank_results,
-            file_keys_from_candidates(diversity_keys),
-            self.config.RERANK_TOP_N,
-            self.config.RERANK_MAX_PER_FILE,
-        )
-
         candidate_contexts = self._build_candidate_contexts(
             search_results, candidate_docs, aggregated_meta, agg_index_map
         )
+        rerank_contexts = self._build_candidate_contexts(
+            search_results, candidate_docs, aggregated_meta, agg_index_map, for_rerank=True, question=user_input,
+        )
+        rerank_results = self.reranker.rerank(
+            query=user_input,
+            documents=rerank_contexts,
+            top_n=self.config.RERANK_TOP_N * self.config.RERANK_OVERSAMPLE
+        ) if candidate_docs else []
+        # 多样性按候选列表对齐文件键（聚合后 candidate_docs 与 search_results 索引不再一一对应）
+        initial_ranked = list(rerank_results)
+        rerank_results = self._select_evidence(
+            user_input, rerank_results, search_results, candidate_docs, aggregated_meta, agg_index_map,
+            rerank_contexts=rerank_contexts,
+        )
+        adaptive_report = None
+        if getattr(self.config, "ADAPTIVE_EVIDENCE_ENABLED", False) and not is_weekly_question(user_input):
+            selected_indices = {item["index"] for item in rerank_results}
+            search_results, adaptive_report = self._adaptive_candidate_evidence(
+                user_input, search_results, candidate_docs, aggregated_meta, agg_index_map,
+                rerank_results + [item for item in initial_ranked if item["index"] not in selected_indices],
+                self.conversation_state.filters,
+            )
+            candidate_docs = [hit["payload"]["content"] for hit in search_results]
+            candidate_contexts = self._build_candidate_contexts(search_results, candidate_docs, {}, {})
+            rerank_results = [{"index": index, "relevance_score": hit["_adaptive_selection"]["relevance_score"]}
+                              for index, hit in enumerate(search_results)]
+        elif getattr(self.config, "ADAPTIVE_EVIDENCE_ENABLED", False):
+            trace = get_trace()
+            if trace is not None:
+                trace.extra["adaptive_evidence_bypass"] = "weekly_scope_uses_existing_specialized_path"
+
+        if getattr(self.config, "TABLE_QUERY_ROWS_ENABLED", False):
+            candidate_docs, aggregated_meta = self._project_selected_table_rows(
+                user_input, search_results, candidate_docs, aggregated_meta, agg_index_map, rerank_results,
+            )
+            candidate_contexts = self._build_candidate_contexts(
+                search_results, candidate_docs, aggregated_meta, agg_index_map,
+            )
         final_contexts = []
         for item in rerank_results:
             idx = item["index"]
@@ -1396,19 +1952,23 @@ class RAGPipeline:
         if verbose:
             print(f"[重排序阶段] 保留前 {len(rerank_results)} 个最相关片段\n")
             for i, item in enumerate(rerank_results, 1):
-                print(f"  [{i}] 相关性分数: {item['relevance_score']:.4f}")
+                score = item.get("relevance_score")
+                print(f"  [{i}] 相关性分数: {score:.4f}" if score is not None else f"  [{i}] 周度证据保留")
 
         # 生成回答
         if verbose:
             print("\n[生成回答]\n")
 
         # 注意：这里假设 generate 方法可以接收历史对话，若不能，先仅使用当前上下文
-        answer = self.generator.generate(
-            query=user_input,
-            contexts=final_contexts,
-            history=self.conversation_state.history[:-1],  # 传入本轮之前的历史
-            stream=self.config.STREAM
-        )
+        if adaptive_report is not None and not final_contexts:
+            answer = "本次尚未取得能可靠支持问题的证据，请核对来源后重试；这不表示原报告或全库没有相关信息。"
+        else:
+            answer = self.generator.generate(
+                query=bounded_generation_question(user_input, adaptive_report),
+                contexts=final_contexts,
+                history=self.conversation_state.history[:-1],
+                stream=self.config.STREAM
+            )
 
         self.conversation_state.history.append({"role": "assistant", "content": answer})
         self.conversation_state.status = ClarifyStatus.READY
@@ -1416,15 +1976,28 @@ class RAGPipeline:
         self._save_conversation(self.conversation_state)
         return answer, True
     
-    def query(self, question: str, verbose: bool = True, stream_callback: Optional[Callable[[str], None]] = None) -> str:
+    def query(
+        self, question: str, verbose: bool = True,
+        stream_callback: Optional[Callable[[str], None]] = None,
+        generation_question: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """RAG 问答入口。
         默认手写链路（由 IRetriever/IReranker/IGenerator 接口编排）；
         use_langchain_chain / use_langchain_retriever 为实验开关，仅调试用。
+
+        question用于检索、过滤与精排；generation_question仅供生成承接工具事实和职责边界。
         """
         trace = get_trace()
         query_started = time.perf_counter()
+        adaptive_report = None
+        self._validate_retrieval_candidate()
         # 0. 【实验】LCEL 完整链路分支（跳过手写 Embedding/检索/Rerank/生成逻辑）
         if self.use_langchain_chain:
+            if generation_question is not None:
+                return {
+                    "content": "当前检索链路不支持独立的财务解释上下文，本次未生成研报原因。",
+                    "image": [], "references": [],
+                }
             print("[QUERY DEBUG] 进入 LCEL 分支")
             try:
                 if self.langchain_rag_chain is None:
@@ -1444,24 +2017,50 @@ class RAGPipeline:
         # 1. 检索（默认手写链路；use_langchain_retriever 为实验链路） 
         filter_box: Dict[str, Any] = {}
         filter_thread = threading.Thread(
-            target=lambda: filter_box.__setitem__("filters", self._parse_filters_with_llm(question)),
+            target=copy_context().run,
+            args=(lambda: filter_box.__setitem__("filters", self._parse_filters_with_llm(question)),),
             daemon=True,
         )
-        filter_thread.start()
+        scope_spec = report_scope_spec(question)
+        if scope_spec is None:
+            filter_thread.start()
         query_filter = None  # 硬过滤已架空，仅保留软约束
 
         t_retrieval = time.perf_counter()
-        search_results = self._get_retriever().retrieve(question, query_filter=query_filter)
+        if scope_spec is not None:
+            search_results = self._get_retriever().retrieve(
+                f"{scope_spec.predicate} 风险提示",
+                query_filter=query_filter,
+                top_k=max(
+                    self.config.RETRIEVAL_K,
+                    getattr(self.config, "HYBRID_TOPK_VECTOR", self.config.RETRIEVAL_K),
+                    getattr(self.config, "HYBRID_TOPK_BM25", self.config.RETRIEVAL_K),
+                ),
+            )
+            recalled_count = len(search_results)
+            search_results = select_report_scope_hits(
+                scope_spec, search_results, self._get_stock_vocabulary(),
+            )
+            if trace is not None:
+                trace.extra["report_scope_retrieval"] = {
+                    "recalled_count": recalled_count, "qualified_company_count": len(search_results),
+                    "coverage": "retrieved_evidence_candidates_not_exhaustive",
+                }
+        else:
+            search_results = self._get_retriever().retrieve(question, query_filter=query_filter)
         if trace is not None:
             trace.record_stage("retrieval_ms", (time.perf_counter() - t_retrieval) * 1000.0)
             trace.extra["retrieved_count"] = len(search_results)
-        if not search_results and (self.use_langchain_retriever or self.use_hybrid_retriever):
+        if not search_results and (self.use_langchain_retriever or self.use_hybrid_retriever) and not (
+            getattr(self.config, "ADAPTIVE_EVIDENCE_ENABLED", False) and scope_spec is None
+        ):
             # 实验链路：空召回直接返回（与历史行为一致） 
             if trace is not None:
                 trace.record_stage("query_total_ms", (time.perf_counter() - query_started) * 1000.0)
             return {"content": "未找到相关内容，请尝试其他问题。", "image": [], "references": []}
         # 过滤条件解析与检索并行：检索完成后等待其结束（超时则放弃软过滤）
-        filter_thread.join(timeout=8.0)
+        if scope_spec is None:
+            filter_thread.join(timeout=8.0)
         filters = filter_box.get("filters") or QueryFilters()
         if verbose and filters.has_any_filter():
             print(f"[过滤条件（软约束）] {filters}")
@@ -1474,6 +2073,7 @@ class RAGPipeline:
                 label = ""
             print(f"\n[检索阶段] 召回 {len(search_results)} 个相关片段{label}")
         # 4a-0. 裸表行闸门（B-59 A，默认关）：排除「提到公司但不含指标词」的表格碎片（如 `300181. SZ 佐力药业 0.72 …`）
+        search_results = prepare_evidence_hits(search_results)
         if getattr(self.config, "ROW_GATE_ENABLED", False):
             search_results, row_meta = apply_row_gate(
                 search_results,
@@ -1482,19 +2082,17 @@ class RAGPipeline:
             )
             if verbose:
                 print(f"[裸表行闸门] 丢弃 {row_meta['dropped']}/{row_meta['n_in']} 条")
-        # 4a. 实体硬闸门（L5-B，默认关）：软约束只置换同一集合、无法移除候选（精排吃全部候选且对输入顺序不敏感），
-        #     只有硬过滤才能改变最终 top-10；命中不足 min_keep 时自动跳过（多主体/行业题保护）
-        if getattr(self.config, "ENTITY_GATE_ENABLED", False):
-            search_results, gate_meta = apply_entity_gate(
-                search_results,
-                stock_name=filters.stock_name,
-                stock_code=filters.stock_code,
-                min_keep=self.config.ENTITY_GATE_MIN_KEEP,
-                keep_unknown_entity=self.config.ENTITY_GATE_KEEP_UNKNOWN,
-                known_names=self._get_stock_vocabulary(),
-            )
-            if verbose:
-                print(f"[实体闸门] {gate_meta['reason']}")
+        search_results, gate_meta = self._gate_query_entities(question, search_results, filters)
+        if verbose:
+            print(f"[实体闸门] {gate_meta['reason']}")
+        if trace is not None:
+            trace.extra["entity_gate"] = gate_meta
+        if not search_results and not (
+            getattr(self.config, "ADAPTIVE_EVIDENCE_ENABLED", False) and scope_spec is None
+        ):
+            if trace is not None:
+                trace.record_stage("query_total_ms", (time.perf_counter() - query_started) * 1000.0)
+            return {"content": "未找到与所问主体相符的证据，无法据此给出数值。", "image": [], "references": []}
         # 4a-2. 锅炉板闸门（§3.2，与入库开关同源）：声明/签名区（`chunk_type = boilerplate`）不进候选
         if getattr(self.config, "BOILERPLATE_STRIP_ENABLED", False):
             before_bp = len(search_results)
@@ -1516,10 +2114,13 @@ class RAGPipeline:
         search_results = search_results[:self.config.RETRIEVAL_K]
 
         # 提取文档内容
+        search_results = self._restore_revenue_growth_rows(question, search_results)
+        search_results = self._restore_weekly_table_rows(question, search_results)
+        search_results = self._restore_candidate_table_evidence(search_results, question)
         candidate_docs = [res["payload"]["content"] for res in search_results]
 
         # ----- 判断是否需要父表聚合 -----
-        if self._should_aggregate_table(question):
+        if scope_spec is None and self._should_aggregate_table(question):
             if verbose:
                 print("[聚合模式] 检测到趋势/对比类问题，将合并相关表格行")
             candidate_docs, _, aggregated_meta, agg_index_map = self._aggregate_parent_table(search_results, candidate_docs)
@@ -1529,103 +2130,203 @@ class RAGPipeline:
 
         # 5. Rerank 重排序（请求 oversample 条，再按每文件上限收敛回 RERANK_TOP_N）
         t_rerank = time.perf_counter()
-        rerank_results = self.reranker.rerank(
-            query=question,
-            documents=candidate_docs,
-            top_n=self.config.RERANK_TOP_N * self.config.RERANK_OVERSAMPLE
-        )
-        if trace is not None:
-            trace.record_stage("rerank_ms", (time.perf_counter() - t_rerank) * 1000.0)
-        # 多样性按候选列表对齐文件键（聚合后 candidate_docs 与 search_results 索引不再一一对应）
-        diversity_keys = (
-            [search_results[agg_index_map[i]] for i in range(len(candidate_docs))] if agg_index_map else search_results
-        )
-        rerank_results = apply_file_diversity(
-            rerank_results,
-            file_keys_from_candidates(diversity_keys),
-            self.config.RERANK_TOP_N,
-            self.config.RERANK_MAX_PER_FILE,
-        )
-
-        # 提取引用信息（取重排后前 N 条；先收集索引，稍后与生成并行构建）
         candidate_contexts = self._build_candidate_contexts(
             search_results, candidate_docs, aggregated_meta, agg_index_map
         )
-        final_contexts = []
-        ref_indices = []
+        rerank_contexts = self._build_candidate_contexts(
+            search_results, candidate_docs, aggregated_meta, agg_index_map, for_rerank=True, question=question,
+        )
+        rerank_results = self.reranker.rerank(
+            query=question,
+            documents=rerank_contexts,
+            top_n=self.config.RERANK_TOP_N * self.config.RERANK_OVERSAMPLE
+        ) if candidate_docs else []
+        if trace is not None:
+            trace.record_stage("rerank_ms", (time.perf_counter() - t_rerank) * 1000.0)
+        # 多样性按候选列表对齐文件键（聚合后 candidate_docs 与 search_results 索引不再一一对应）
+        initial_ranked = list(rerank_results)
+        rerank_results = self._select_evidence(
+            question, rerank_results, search_results, candidate_docs, aggregated_meta, agg_index_map,
+            rerank_contexts=rerank_contexts,
+        )
+        if (
+            getattr(self.config, "ADAPTIVE_EVIDENCE_ENABLED", False)
+            and scope_spec is None and not is_weekly_question(question)
+        ):
+            selected_indices = {item["index"] for item in rerank_results}
+            search_results, adaptive_report = self._adaptive_candidate_evidence(
+                question, search_results, candidate_docs, aggregated_meta, agg_index_map,
+                rerank_results + [item for item in initial_ranked if item["index"] not in selected_indices], filters,
+            )
+            candidate_docs = [hit["payload"]["content"] for hit in search_results]
+            aggregated_meta, agg_index_map = {}, {}
+            candidate_contexts = self._build_candidate_contexts(search_results, candidate_docs, {}, {})
+            rerank_results = [{"index": index, "relevance_score": hit["_adaptive_selection"]["relevance_score"]}
+                              for index, hit in enumerate(search_results)]
+            if not search_results:
+                if trace is not None:
+                    trace.record_stage("query_total_ms", (time.perf_counter() - query_started) * 1000.0)
+                return {
+                    "content": "本次证据筛选未能完成，暂不能可靠回答，请稍后重试。" if adaptive_report["stop_reason"] == "component_error"
+                    else "本次检索尚未取得能直接支持原问题的证据，暂不能可靠作答；这不代表原报告或全库没有相关信息。",
+                    "image": [], "references": [],
+                }
+        elif getattr(self.config, "ADAPTIVE_EVIDENCE_ENABLED", False) and trace is not None:
+            trace.extra["adaptive_evidence_bypass"] = (
+                "weekly_scope_uses_existing_specialized_path" if is_weekly_question(question)
+                else "report_scope_uses_existing_specialized_path"
+            )
+
+        if getattr(self.config, "TABLE_QUERY_ROWS_ENABLED", False):
+            candidate_docs, aggregated_meta = self._project_selected_table_rows(
+                question, search_results, candidate_docs, aggregated_meta, agg_index_map, rerank_results,
+            )
+            candidate_contexts = self._build_candidate_contexts(
+                search_results, candidate_docs, aggregated_meta, agg_index_map,
+            )
+        ref_indices = [item["index"] for item in rerank_results]
         if verbose:
             print(f"[重排序阶段] 保留前 {len(rerank_results)} 个最相关片段\n")
             for i, item in enumerate(rerank_results, 1):
-                print(f"  [{i}] 相关性分数: {item['relevance_score']:.4f}")
-                idx = item["index"]
-                doc_text = candidate_contexts[idx] if idx < len(candidate_contexts) else ""
-                final_contexts.append(doc_text)
-                ref_indices.append(idx)
-        else:
-            for item in rerank_results:
-                idx = item["index"]
-                doc_text = candidate_contexts[idx] if idx < len(candidate_contexts) else ""
-                final_contexts.append(doc_text)
-                ref_indices.append(idx)
+                score = item.get("relevance_score")
+                print(f"  [{i}] 相关性分数: {score:.4f}" if score is not None else f"  [{i}] 周度证据保留")
+        gen_top_n = getattr(self.config, "GENERATOR_CONTEXT_TOP_N", 10) or 0
+        if gen_top_n > 0:
+            ref_indices = ref_indices[:gen_top_n]
+        evidence_prefix = f"R{uuid.uuid4().hex[:12]}"
+        evidence_ids = [f"{evidence_prefix}-E{position}" for position in range(1, len(ref_indices) + 1)]
+        contexts_by_id = {
+            evidence_id:
+            f"[{evidence_id}]\n{candidate_contexts[idx]}"
+            for evidence_id, idx in zip(evidence_ids, ref_indices)
+        }
 
-        # 生成上下文剪枝：Rerank 后仅保留前 GENERATOR_CONTEXT_TOP_N 条喂生成，压 prefill 耗时（引用仍按 RERANK_TOP_N 全量构建）
-        gen_top_n = getattr(self.config, "GENERATOR_CONTEXT_TOP_N", 5) or 0
-        if gen_top_n > 0 and len(final_contexts) > gen_top_n:
-            if verbose:
-                print(f"[生成上下文剪枝] {len(final_contexts)} -> {gen_top_n} 条（引用仍保留 {len(ref_indices)} 条）")
-            final_contexts = final_contexts[:gen_top_n]
-
-        # 4. 生成回答：后台线程流式生成，引用构建与其并行，缩短首 token 前耗时
         if verbose:
-            print("\n[生成回答]\n")
-        gen_box: Dict[str, Any] = {}
+            print("\n[引用核验]\n")
 
-        def _generate_worker() -> None:
-            gen_started = time.perf_counter()
-            try:
-                gen_box["text"] = self.generator.generate(
-                    query=question,
-                    contexts=final_contexts,
-                    stream=stream_callback is not None,
-                    on_chunk=stream_callback,
-                )
-            except Exception as e:  # noqa: BLE001
-                gen_box["error"] = e
-            finally:
-                gen_box["elapsed_ms"] = (time.perf_counter() - gen_started) * 1000.0
-
-        t_generate = time.perf_counter()
-        # 复制 contextvars，让生成线程里的 LLMGenerator 能拿到同一个 RequestTrace
-        gen_thread = threading.Thread(
-            target=contextvars.copy_context().run,
-            args=(_generate_worker,),
-            daemon=True,
-        )
-        gen_thread.start()
-
-        # 引用构建与生成并行（内部多线程 + 图片标题缓存，避免 LLM 调用拖慢首 token）
+        t_references = time.perf_counter()
         with ThreadPoolExecutor(max_workers=4) as ref_executor:
             futures = [
-                ref_executor.submit(self._build_reference_for_doc, idx, search_results, candidate_docs, aggregated_meta, agg_index_map)
+                ref_executor.submit(copy_context().run, self._build_reference_for_doc, idx, search_results, candidate_docs, aggregated_meta, agg_index_map)
                 for idx in ref_indices
             ]
             references = [f.result() for f in futures]
+        for evidence_id, reference in zip(evidence_ids, references):
+            reference["evidence_id"] = evidence_id
+            if scope_spec is not None and reference.get("report_scope_material"):
+                risk_text = "\n\n".join(reference["report_scope_material"]["risk_sections"])
+                reference.update({
+                    "text": risk_text, "text_total": len(risk_text), "text_truncated": False,
+                    "paper_image": "", "_full_text": risk_text, "evidence_role": "company_risk_scope",
+                })
+                if "full_text" in reference:
+                    reference["full_text"] = risk_text
+        if adaptive_report is not None:
+            adaptive_report["reference_bindings"] = [
+                {"evidence_id": evidence_id, "candidate_id": search_results[index]["_adaptive_selection"]["candidate_id"]}
+                for evidence_id, index in zip(evidence_ids, ref_indices)
+            ]
 
-        gen_thread.join()
+        references = self._filter_citations(references, verbose=verbose)
+        if adaptive_report is not None:
+            adaptive_report["post_citation_count"] = len(references)
+        if adaptive_report is not None and len(references) != len(ref_indices):
+            adaptive_report.update({"model_assessed_sufficient": False, "stop_reason": "citation_filter_removed_evidence"})
+        final_contexts = [contexts_by_id[reference["evidence_id"]] for reference in references]
         if trace is not None:
-            trace.record_stage("generate_ms", gen_box.get("elapsed_ms"))
-            trace.extra["generate_wait_overhead_ms"] = round(
-                (time.perf_counter() - t_generate) * 1000.0 - float(gen_box.get("elapsed_ms") or 0.0),
-                3,
-            )
+            trace.record_stage("reference_validation_ms", (time.perf_counter() - t_references) * 1000.0)
             trace.extra["context_count"] = len(final_contexts)
             trace.extra["reference_count"] = len(references)
-        if "error" in gen_box:
-            raise gen_box["error"]
-        answer_text = gen_box["text"]
+            trace.extra["retrieval_question_chars"] = len(question)
+            trace.extra["generation_question_chars"] = len(generation_question or question)
+            trace.extra["separate_generation_question"] = generation_question is not None
+        if not references:
+            if trace is not None:
+                trace.record_stage("query_total_ms", (time.perf_counter() - query_started) * 1000.0)
+            return {
+                "content": "本次检索证据未通过引用核验，暂不能据此回答，请核对来源后重试。",
+                "image": [], "references": [],
+            }
+        if verbose:
+            print("\n[生成回答]\n")
+        from memory.evidence_runtime import active_observer
 
-        # 5. 引用核验与过滤（拦截缺失文件引用）
-        references = self._filter_citations(references, verbose=verbose)
+        reliability = active_observer()
+        if reliability is not None and generation_question is None:
+            references = reliability.recover_documents(question, references, self.citation_validator)
+            from core.period_percentage import period_percentage_result
+
+            controlled_result = period_percentage_result(question, references)
+            if controlled_result is not None:
+                self._annotate_reference_claims(controlled_result, question=question)
+                if stream_callback is not None:
+                    stream_callback(controlled_result["content"])
+                if trace is not None:
+                    trace.record_stage("query_total_ms", (time.perf_counter() - query_started) * 1000.0)
+                return controlled_result
+        period_result = build_period_result(question, references) if generation_question is None else None
+        if period_result is not None:
+            self._annotate_reference_claims(period_result, question=question)
+            if stream_callback is not None:
+                stream_callback(period_result["content"])
+            if trace is not None:
+                trace.extra["period_report_contract"] = period_result["calculation_contract"]["version"]
+                trace.record_stage("query_total_ms", (time.perf_counter() - query_started) * 1000.0)
+            return period_result
+        weekly_result = build_weekly_result(question, references) if generation_question is None else None
+        if weekly_result is not None:
+            self._annotate_reference_claims(weekly_result, question=question)
+            if stream_callback is not None:
+                stream_callback(weekly_result["content"])
+            if trace is not None:
+                trace.extra["weekly_report_contract"] = weekly_result["calculation_contract"]["version"]
+                trace.record_stage("query_total_ms", (time.perf_counter() - query_started) * 1000.0)
+            return weekly_result
+        point_result = None
+        if generation_question is None:
+            references_by_id = {reference["evidence_id"]: reference for reference in references}
+            point_evidence = []
+            for evidence_id, idx in zip(evidence_ids, ref_indices):
+                if evidence_id not in references_by_id:
+                    continue
+                original_idx = agg_index_map.get(idx, idx) if agg_index_map else idx
+                payload = dict(search_results[original_idx]["payload"])
+                payload.update({"content": candidate_docs[idx]})
+                if aggregated_meta and idx in aggregated_meta:
+                    payload.update(aggregated_meta[idx])
+                if (payload.get("source_table_binding") or {}).get("method") == "unique_original_table_row":
+                    payload["content"] = search_results[original_idx]["payload"]["content"]
+                point_evidence.append({"payload": payload, "reference": references_by_id[evidence_id]})
+            point_result = build_table_point_result(question, point_evidence)
+        if point_result is not None:
+            self._annotate_reference_claims(point_result, question=question)
+            if stream_callback is not None:
+                stream_callback(point_result["content"])
+            if trace is not None:
+                trace.extra["table_point_fact_count"] = len(point_result["calculation_contract"]["facts"])
+                trace.record_stage("query_total_ms", (time.perf_counter() - query_started) * 1000.0)
+            return point_result
+        comparison = build_percentage_comparison(question, references) if generation_question is None else None
+        if comparison is not None:
+            operands = "；".join(
+                f"{operand['subject']}，{operand['period']}{operand['metric']}，"
+                f"{operand['value']}% [{operand['evidence_id']}]"
+                for operand in comparison["operands"]
+            )
+            final_contexts[-1] += "\n\n" + VERIFIED_PERCENTAGE_CONTEXT_TEMPLATE.format(
+                operands=operands, formula=comparison["formula"],
+            )
+            if trace is not None:
+                trace.extra["verified_percentage_comparison"] = comparison["version"]
+        t_generate = time.perf_counter()
+        answer_text = self.generator.generate(
+            query=bounded_generation_question(generation_question or question, adaptive_report),
+            contexts=final_contexts,
+            stream=stream_callback is not None,
+            on_chunk=stream_callback,
+        )
+        if trace is not None:
+            trace.record_stage("generate_ms", (time.perf_counter() - t_generate) * 1000.0)
 
         result = {
                 "content": answer_text,
@@ -1633,7 +2334,7 @@ class RAGPipeline:
                 "references": references
             }
         # 6. claim 级引用定位：把每条引用对应到答案里的具体断言（产品层展示用）
-        self._annotate_reference_claims(result)
+        self._annotate_reference_claims(result, question=question)
         if trace is not None:
             trace.record_stage("query_total_ms", (time.perf_counter() - query_started) * 1000.0)
         return result

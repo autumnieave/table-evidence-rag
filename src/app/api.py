@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.schemas import ChatRequest, ChatResponse, ClarifyRequest
 from utils.api_security import create_rate_limiter, extract_api_key, parse_api_keys
-from utils.query_cache import make_cache_key
+from utils.query_cache import answer_cache_namespace, make_cache_key
 from utils.sse_stream import (
     SSEResumeStore,
     format_sse,
@@ -57,7 +57,7 @@ if getattr(config, "MULTI_STAGE_RETRIEVAL_ENABLED", False):
         )
         print(f"[startup] 多阶段检索预热完成: {info}")
     except Exception as e:  # noqa: BLE001
-        logger.warning("multi_stage_warmup_failed error=%s", e)
+        logger.warning("multi_stage_warmup_failed error_type=%s", type(e).__name__)
         print(f"[startup] 多阶段检索预热失败: {e}")
 try:
     from pipelines.citation_validator import CitationValidator
@@ -71,8 +71,10 @@ except Exception as e:  # noqa: BLE001
     print(f"[startup] 引用核验索引预热失败（可忽略）: {e}")
 
 app = FastAPI(title="智能问数系统 API")
-# 1. 挂载 result 目录（让图片可以通过 URL 访问）
-app.mount("/result", StaticFiles(directory="result"), name="result")
+# 首次从源码启动时，Git 忽略的图片目录尚不存在。
+result_dir = Path("result")
+result_dir.mkdir(exist_ok=True)
+app.mount("/result", StaticFiles(directory=result_dir), name="result")
 
 # 允许跨域（前端开发时需要）
 app.add_middleware(
@@ -233,7 +235,7 @@ async def structured_logging_middleware(request: Request, call_next):
     try:
         response = await call_next(request)
     except Exception as exc:
-        trace.error = str(exc)
+        trace.error = type(exc).__name__
         finalize_and_log(
             trace,
             log_dir=_observability_log_dir(),
@@ -248,6 +250,7 @@ async def structured_logging_middleware(request: Request, call_next):
             set_trace(None)
         raise
 
+    response.headers.setdefault("X-Trace-Id", trace.trace_id)
     trace.status_code = response.status_code
     trace.status = "ok" if response.status_code < 500 else "error"
 
@@ -375,7 +378,7 @@ async def chat(request: ChatRequest, http_request: Request, response: Response):
     cache = _get_query_cache()
     cache_key = None
     if cache is not None:
-        cache_key = make_cache_key("chat", request.mode, request.user_id, request.question)
+        cache_key = make_cache_key("chat", answer_cache_namespace(request.mode, request.user_id, config), request.question)
         hit = cache.get(cache_key)
         if hit is not None:
             if trace is not None:
@@ -388,7 +391,7 @@ async def chat(request: ChatRequest, http_request: Request, response: Response):
             return _with_default_route_type(hit, request.mode)
 
     semantic = _get_semantic_cache()
-    semantic_ns = f"{(request.mode or 'rag')}:{request.user_id}"
+    semantic_ns = answer_cache_namespace(request.mode or "rag", request.user_id, config)
     if semantic is not None:
         semantic_hit = await asyncio.to_thread(semantic.get, request.question, semantic_ns)
         if semantic_hit is not None:
@@ -424,7 +427,12 @@ async def chat(request: ChatRequest, http_request: Request, response: Response):
         response.headers["X-Cache-Status"] = "miss"
         return result
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        if trace is not None:
+            trace.error = type(e).__name__
+        raise HTTPException(
+            status_code=500,
+            detail="请求处理失败，请稍后重试。请提供 X-Trace-Id 以便排查。",
+        ) from None
 
 class _LiveStream:
     """一条正在生成的流；后台任务独立于 HTTP 连接，断线后可继续写事件。"""
@@ -498,7 +506,10 @@ def _get_sse_store() -> SSEResumeStore:
             )
             redis_client.ping()
         except Exception as exc:  # noqa: BLE001
-            logger.warning("sse_resume_redis_unavailable fallback=memory error=%s", exc)
+            logger.warning(
+                "sse_resume_redis_unavailable fallback=memory error_type=%s",
+                type(exc).__name__,
+            )
             redis_client = None
     _SSE_STORE = SSEResumeStore(
         redis_client=redis_client,
@@ -687,6 +698,14 @@ def _find_resumable(
     if live is not None:
         return live
     events = store.load_events(request.user_id, last_event_id)
+    # Redis 可能仍保留升级前写入的异常原文；回放时统一替换为安全提示。
+    events = [
+        {
+            **event,
+            "message": "请求处理失败，请稍后重试。请提供 X-Trace-Id 以便排查。",
+        } if event.get("type") == "error" else event
+        for event in events
+    ]
     return _ReplayStream(
         stream_id,
         request.user_id,
@@ -758,12 +777,12 @@ async def _run_generation(
             try:
                 cache.set(cache_key, result)
             except Exception as exc:  # noqa: BLE001
-                logger.warning("sse_exact_cache_set_failed error=%s", exc)
+                logger.warning("sse_exact_cache_set_failed error_type=%s", type(exc).__name__)
         if semantic is not None:
             try:
                 await asyncio.to_thread(semantic.set, session.question, result, semantic_ns)
             except Exception as exc:  # noqa: BLE001
-                logger.warning("sse_semantic_cache_set_failed error=%s", exc)
+                logger.warning("sse_semantic_cache_set_failed error_type=%s", type(exc).__name__)
 
         content = str(result.get("content") or "")
         emit(_meta_event(result, session.mode, stages, False, None))
@@ -780,17 +799,20 @@ async def _run_generation(
         if session.trace is not None:
             session.trace.status = "ok"
     except Exception as exc:  # noqa: BLE001
-        logger.exception("sse_generation_failed stream_id=%s", session.stream_id)
+        logger.error(
+            "sse_generation_failed stream_id=%s error_type=%s",
+            session.stream_id, type(exc).__name__,
+        )
         emit({
             "type": "error",
-            "message": str(exc),
+            "message": "请求处理失败，请稍后重试。请提供 X-Trace-Id 以便排查。",
             "retryable": _is_retryable_error(exc),
         })
-        session.error = str(exc)
-        store.mark_done(session.user_id, session.stream_id, error=str(exc))
+        session.error = type(exc).__name__
+        store.mark_done(session.user_id, session.stream_id, error=type(exc).__name__)
         if session.trace is not None:
             session.trace.status = "error"
-            session.trace.error = str(exc)
+            session.trace.error = type(exc).__name__
     finally:
         session.done = True
         if session.queue is not None:
@@ -835,14 +857,14 @@ async def chat_stream(request: ChatRequest, http_request: Request):
         cache_layer = None
         semantic_similarity = None
         if cache is not None:
-            cache_key = make_cache_key("chat", request.mode, request.user_id, request.question)
+            cache_key = make_cache_key("chat", answer_cache_namespace(request.mode, request.user_id, config), request.question)
             hit = cache.get(cache_key)
             if hit is not None:
                 cached_result = hit
                 cache_layer = "exact"
 
         semantic = None
-        semantic_ns = f"{request.mode}:{request.user_id}"
+        semantic_ns = answer_cache_namespace(request.mode, request.user_id, config)
         if cached_result is None:
             semantic = _get_semantic_cache()
             if semantic is not None:
@@ -901,7 +923,12 @@ async def chat_clarify(request: ClarifyRequest, http_request: Request):
             "clarify_done": done,
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        if trace is not None:
+            trace.error = type(e).__name__
+        raise HTTPException(
+            status_code=500,
+            detail="请求处理失败，请稍后重试。请提供 X-Trace-Id 以便排查。",
+        ) from None
 
 
 @app.get("/health")

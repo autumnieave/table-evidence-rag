@@ -1,12 +1,11 @@
 # -*- coding: utf-8 -*-
 """
 整合脚本：PDF 财务报表提取 + 单条数据校验 + 入库 + 重试机制
-完全保留原始 pdf2csv 和 check 的核心逻辑，仅做流程封装。
+PDF表格提取沿用既有流程，数字保真、Prompt和入库前纯校验集中到独立模块。
 """
 
 import pdfplumber
 import pandas as pd
-import numpy as np
 from openai import OpenAI
 import json
 import re
@@ -19,23 +18,34 @@ import uuid
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dotenv import load_dotenv
-load_dotenv()
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from config.rag_config import get_config
+from prompts.extraction import EXTRACTION_SYSTEM_PROMPT, EXTRACTION_USER_PROMPT_TEMPLATE
+from tools.financial_extraction import (
+    FinancialRecordValidator, bind_report_identity, dataframe_to_markdown, parse_extraction_record,
+)
+
+_config = get_config()
 
 # 全局文件写入锁
 csv_lock = threading.Lock()
 
 # ================== 配置参数（与原代码一致） ==================
-OPENAI_API_KEY = os.getenv("DASHSCOPE_API_KEY", "")
+OPENAI_API_KEY = _config.DASHSCOPE_API_KEY or ""
 OPENAI_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 AI_MODEL_TITLE = "qwen-long-latest"
 AI_MODEL_EXTRACT = "qwen3.5-flash"
 
 DB_CONFIG = {
-    'host': '127.0.0.1',
-    'user': 'root',
-    'password': '123456',
-    'database': 'financial_database',
+    'host': _config.MYSQL_HOST,
+    'port': _config.MYSQL_PORT,
+    'user': _config.MYSQL_USER,
+    'password': _config.MYSQL_PASSWORD,
+    'database': _config.MYSQL_DATABASE,
     'charset': 'utf8mb4'
 }
 
@@ -473,8 +483,11 @@ def safe_json_parse(s, default=None):
     except:
         return default
 
-def process_table(table_type, pdf_type, pdf_file, rules, stock_code=None, stock_abbr=None):
-    # 完全原样保留 pdf2csv 中的 process_table 函数
+def process_table(
+    table_type: list[str], pdf_type: str, pdf_file: str, rules: list[pd.DataFrame],
+    stock_code: str | None = None, stock_abbr: str | None = None,
+) -> tuple[list[dict[str, Any]] | str, int | None]:
+    """按原表位置组织证据，使用集中Prompt抽取四表并保留JSON十进制原值。"""
     raw_table = []
     for i, type in enumerate(table_type):
         if pdf_type == '摘要':
@@ -530,6 +543,7 @@ def process_table(table_type, pdf_type, pdf_file, rules, stock_code=None, stock_
             raw_table.append(df)
         else:
             print("❌ 未提取到任何表格")
+            raw_table.append(None)
 
     non_table_text = extract_non_table_text(pdf_file)
     key_metrics_text = extract_key_metrics_text(pdf_file)
@@ -538,82 +552,18 @@ def process_table(table_type, pdf_type, pdf_file, rules, stock_code=None, stock_
 
     all_tables = []
     report_year = None
+    financial_tables = "\n\n".join(
+        f"## 合并{table_type[index]}\n{dataframe_to_markdown(frame)}"
+        for index, frame in enumerate(raw_table)
+    )
     for i in range(len(rules)):
         client = OpenAI(api_key=OPENAI_API_KEY, base_url=OPENAI_BASE_URL)
-        # 以下提示词完全原样保留
-        system_prompt = f"""
-        你是一位专业的财务数据提取专家。你的任务是从财务报表 DataFrame 中，
-        根据字段定义表的字段类型和字段说明，准确提取对应的数据值。
-
-        请严格按照以下规则工作：
-        1. 理解每个字段的中文名称和字段说明
-        2. 在 DataFrame 的列名和行内容中查找匹配的数据，优先取用研报已披露的现成指标值
-        3. 注意数值单位（万元、元、%等）， DataFrame 财务报表数据以元为单位，必须统一转换为字段定义中的单位，并将转换过程记录在 extraction_notes 中，例如经营活动产生的现金流量净额为-57721288.63元，字段定义表中单位为万元，则需要转换为-5772.13万元，并记录为：现金流量净额-57721288.63元，除以10000转换为-5772.13万元
-        4. 只能从 DataFrame 和报告文本中提取数据，不允许使用任何外部知识或数据，更不要猜测
-        5. 对于无法直接找到的数据，可以尝试根据字段定义表的字段说明和计算公式进行计算（若字段定义表的字段说明和计算公式有冲突，则以计算公式为准），若无法计算，返回 null
-        6. 若输出结果存在 null 值，需要重新检查是否有遗漏的字段或计算错误，确保所有字段都被正确提取或计算
-        7. 再次检查单位转换是否正确，通过将提取的数值乘以单位转换后的倍数，验证是否与原始数据一致，确保没有单位转换错误
-        8. 净资产收益率类字段（roe、roe_weighted_excl_non_recurring）必须优先从"主要会计数据/主要财务指标"章节取用研报披露的现成数值（取本报告期当年列）：roe 对应"加权平均净资产收益率"，roe_weighted_excl_non_recurring 对应"扣除非经常性损益后的加权平均净资产收益率"；仅当研报确实未披露该指标时，才允许按下方公式计算，且必须在 extraction_notes 中注明"采用计算值"及计算过程
-
-        计算公式：
-        ROE = 净利润 / [(期初所有者权益合计 + 期末所有者权益合计) / 2]（仅当研报未披露加权平均净资产收益率时使用）
-        每股净资产 = 所有者权益合计 / 总股本（或实收资本）
-        销售毛利率 = (营业总收入−营业成本) / 营业总收入 * 100%
-        销售净利率 = 净利润 / 营业总收入 * 100%
-        同比增长率 = (本期数值 - 上期数值) / 上期数值 * 100%
-        每股经营现金流量 = 经营活动产生的现金流量净额 / 总股本（或实收资本）
-        所有者权益合计 = 总资产 - 总负债
-        """
-
-        user_prompt = f"""
-        ## 字段定义表
-        {rules[i].to_markdown(index=False)}
-
-        ## DataFrame 财务报表数据
-        {raw_table[0].to_markdown(index=False) if len(raw_table) > 0 else ''}
-        {raw_table[1].to_markdown(index=False) if len(raw_table) > 1 else ''}
-        {raw_table[2].to_markdown(index=False) if len(raw_table) > 2 else ''}
-
-        ## 报告第一页内容
-        {non_table_text}
-        深交所股票简称与代码对照表：{NAME2CODE}
-        上交所股票代码与简称对照表：{CODE2NAME}
-
-        ## 已知信息
-        - 股票代码：{stock_code if stock_code else "待识别"}
-        - 股票简称：{stock_abbr if stock_abbr else "待识别"}
-
-        ## 任务
-        请分析 DataFrame 数据和报告第一页内容，提取上述字段定义中的所有字段值，按照字段定义的顺序返回，返回类型为“字段类型”。
-
-        ## 输出格式要求
-        请输出严格的 JSON 格式，结构如下：
-        {{
-            "serial_number": null,
-            "stock_code": "股票代码字符串",
-            "stock_abbr": "股票简称字符串",
-            "asset_cash_and_cash_equivalents": 12345.67,
-            "asset_accounts_receivable": 23456.78,
-            ...
-            "report_period": "FY",
-            "report_year": 1970,
-            "extraction_notes": "提取过程中的说明，如哪些字段未找到、未找到的字段是否能通过计算得到、单位转换说明等"
-        }}
-
-        注意：
-        1. 数值字段直接返回数字，不要带单位
-        2. 字符串字段返回字符串
-        3. 找不到的字段返回 null
-        4. 必须包含 extraction_notes 说明提取情况，其中必须使用中文字符，包括标点符号
-        4. 只能返回纯 JSON 格式，不能包含任何其他文本
-        5. 字段名称必须与字段定义表中的字段名称完全一致
-        6. 返回的字典必须包含字段定义表中的所有字段，缺失字段必须以 null 填充
-        7. 字段必须按照字段定义表中字段的顺序返回
-        8. '净利润'类字段一律取"归属于母公司股东的净利润"（优先采用"主要会计数据/主要财务指标"章节披露的归母净利润，取本报告期当年列）；利润表中的"净利润"含少数股东损益，禁止直接用于净利润类字段的提取和计算
-        9. 任意同比的计算公式都是：同比=（本期数值-上期数值）/上期数值*100%
-        10. DataFrame 财务报表数据中的所有数据都是以元为单位的原始数据，字段定义表中的单位可能是万元或元，请根据字段定义表中的单位进行必要的转换
-        11. 必须先统一单位，再进行计算
-        """
+        system_prompt = EXTRACTION_SYSTEM_PROMPT
+        user_prompt = EXTRACTION_USER_PROMPT_TEMPLATE.format(
+            field_definitions=dataframe_to_markdown(rules[i]), financial_tables=financial_tables,
+            report_text=non_table_text, name_to_code=NAME2CODE, code_to_name=CODE2NAME,
+            stock_code=stock_code or "待识别", stock_abbr=stock_abbr or "待识别",
+        )
 
         completion = client.chat.completions.create(
             model=AI_MODEL_EXTRACT,
@@ -627,11 +577,8 @@ def process_table(table_type, pdf_type, pdf_file, rules, stock_code=None, stock_
         print("🤖 正在调用 AI API 进行字段提取...")
         result = completion.choices[0].message.content
         print(result)
-        if result.startswith("```json"):
-            result = result.strip("```json")
-        if result.endswith("```"):
-            result = result.strip("```")
-        result_dict = safe_json_parse(result, default={})
+        result_dict = parse_extraction_record(result, rules[i]["字段名称"].dropna().tolist())
+        result_dict = bind_report_identity([result_dict], stock_code, stock_abbr)[0]
         if i == 0:
             report_year = result_dict.get('report_year')
         if i < 3:
@@ -703,13 +650,6 @@ def process_single_pdf(full_path, filename, table_type, rules, output_csvs, db_c
         cash_dict = results[2].get('现金流量表', {})
         core_dict = results[3].get('核心业绩指标表', {})
 
-        # 补充通用字段
-        for d in [bal_dict, inc_dict, cash_dict, core_dict]:
-            d['stock_code'] = stock_code
-            d['stock_abbr'] = stock_name
-            if report_year:
-                d['report_year'] = report_year
-
         # 校验并入库
         is_valid, errors = validator.validate_and_insert(core_dict, inc_dict, bal_dict, cash_dict)
         if is_valid:
@@ -732,73 +672,23 @@ def process_single_pdf(full_path, filename, table_type, rules, output_csvs, db_c
         return {'filename': filename, 'status': 'failed', 'errors': last_errors}
 
 # ================== 校验器（基于 check.py 改编为单行校验） ==================
-class SingleRecordValidator:
-    def __init__(self, db_config):
+class SingleRecordValidator(FinancialRecordValidator):
+    def __init__(self, db_config: dict[str, Any]) -> None:
+        """复用无外部依赖的校验，数据库操作仅保留在显式入库方法。"""
+        super().__init__(
+            amount_tolerance=_config.FINANCIAL_EXTRACTION_AMOUNT_TOLERANCE_10K_YUAN,
+            ratio_tolerance=_config.FINANCIAL_EXTRACTION_RATIO_TOLERANCE_PP,
+        )
         self.db_config = db_config
-        self.errors = []
 
     def _get_connection(self):
         """创建数据库连接"""
         return pymysql.connect(**self.db_config)
 
-    def validate_format(self, record_dict):
-        errs = []
-        if not re.match(r'^\d{6}$', str(record_dict.get('stock_code', ''))):
-            errs.append("股票代码格式错误")
-        if record_dict.get('report_period') not in ['FY', 'Q1', 'HY', 'Q3']:
-            errs.append("报告期格式错误")
-        return errs
-
-    def validate_business_logic(self, core_dict, income_dict, balance_dict, cash_dict):
-        errs = []
-        # 核心表销售净利率
-        try:
-            if core_dict.get('total_operating_revenue') and core_dict.get('net_profit_10k_yuan'):
-                calc = core_dict['net_profit_10k_yuan'] / core_dict['total_operating_revenue'] * 100
-                if abs(calc - core_dict.get('net_profit_margin', 0)) > 1:
-                    errs.append("核心表销售净利率计算不一致")
-        except:
-            pass
-        # 利润表毛利率
-        try:
-            if income_dict.get('total_operating_revenue') and income_dict.get('operating_expense_cost_of_sales'):
-                calc_margin = (income_dict['total_operating_revenue'] - income_dict['operating_expense_cost_of_sales']) / income_dict['total_operating_revenue'] * 100
-                if abs(calc_margin - core_dict.get('gross_profit_margin', 0)) > 1:
-                    errs.append("毛利率计算不一致")
-        except:
-            pass
-        # 资产负债表平衡
-        try:
-            diff = balance_dict['asset_total_assets'] - (balance_dict['liability_total_liabilities'] + balance_dict['equity_total_equity'])
-            if abs(diff) > 10:
-                errs.append("资产负债表不平衡")
-            calc_ratio = balance_dict['liability_total_liabilities'] / balance_dict['asset_total_assets'] * 100
-            if abs(calc_ratio - balance_dict.get('asset_liability_ratio', 0)) > 0.1:
-                errs.append("资产负债率计算不一致")
-        except:
-            pass
-        # 现金流量表
-        try:
-            calc_cf = (cash_dict['operating_cf_net_amount'] + cash_dict['investing_cf_net_amount'] + cash_dict['financing_cf_net_amount']) * 10000
-            if abs(cash_dict['net_cash_flow'] - calc_cf) > abs(calc_cf) * 0.1:
-                errs.append("现金流量表三大现金流之和不等于净现金流")
-        except:
-            pass
-        # 跨表一致性
-        if income_dict.get('total_operating_revenue') != core_dict.get('total_operating_revenue'):
-            errs.append("利润表与核心表营业收入不一致")
-        if income_dict.get('net_profit') != core_dict.get('net_profit_10k_yuan'):
-            errs.append("利润表与核心表净利润不一致")
-        return errs
-
-    def validate_all(self, core_dict, income_dict, balance_dict, cash_dict):
-        self.errors = []
-        for d in [core_dict, income_dict, balance_dict, cash_dict]:
-            self.errors.extend(self.validate_format(d))
-        self.errors.extend(self.validate_business_logic(core_dict, income_dict, balance_dict, cash_dict))
-        return len(self.errors) == 0, self.errors
-
-    def insert_tables_transaction(self, core_dict, income_dict, balance_dict, cash_dict):
+    def insert_tables_transaction(
+        self, core_dict: dict[str, Any], income_dict: dict[str, Any],
+        balance_dict: dict[str, Any], cash_dict: dict[str, Any],
+    ) -> bool:
         """
         在同一事务中插入四张表，全部成功则提交，否则回滚。
         返回 bool 表示是否成功。
@@ -823,35 +713,35 @@ class SingleRecordValidator:
         finally:
             conn.close()
 
-    def _insert_one_table(self, cursor, table_name, record_dict):
-        """单表插入（使用已有的cursor）"""
+    def _insert_one_table(self, cursor: Any, table_name: str, record_dict: dict[str, Any]) -> None:
+        """将已校验原值直接交给驱动，避免DataFrame再次推断数值类型。"""
         exclude_fields = {'extraction_notes', 'serial_number', 'exchange_rate'}
         filtered_dict = {k: v for k, v in record_dict.items() if k not in exclude_fields}
-        # 转换为DataFrame便于处理None
-        df = pd.DataFrame([filtered_dict])
-        df = df.replace(np.nan, None)
-        columns = list(df.columns)
+        columns = list(filtered_dict)
         placeholders = ", ".join(["%s"] * len(columns))
         update_clause = ", ".join([f"{col} = VALUES({col})" for col in columns])
         sql = f"INSERT INTO {table_name} ({', '.join(columns)}) VALUES ({placeholders}) ON DUPLICATE KEY UPDATE {update_clause}"
-        values = tuple(df.iloc[0][col] for col in columns)
+        values = tuple(filtered_dict[column] for column in columns)
         cursor.execute(sql, values)
 
     # ---------- 修改：验证和插入流程（将校验和入库分离，但仍组合） ----------
-    def validate_and_insert(self, core_dict, income_dict, balance_dict, cash_dict):
+    def validate_and_insert(
+        self, core_dict: dict[str, Any], income_dict: dict[str, Any],
+        balance_dict: dict[str, Any], cash_dict: dict[str, Any],
+    ) -> tuple[bool, list[str]]:
         """
         执行校验，若通过则在一个事务中插入四张表，并记录日志。
         注意：日志表写入在插入操作之后，且使用独立连接，不影响事务。
         """
         # 1. 校验
         is_valid, errors = self.validate_all(core_dict, income_dict, balance_dict, cash_dict)
-        status = 1 if is_valid else 0
-
-        # 2. 记录日志（使用独立连接，即时提交）
-        self._log_validation_independent('all_tables', 1, 1 if is_valid else 0, 0 if is_valid else 1, status, '; '.join(errors))
-
         if not is_valid:
             return False, errors
+
+        self._log_validation_independent(
+            'all_tables', 1, 1, 0, 1,
+            json.dumps(self.checks, ensure_ascii=False),
+        )
 
         # 3. 校验通过，执行事务插入
         try:
